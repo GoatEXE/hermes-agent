@@ -9,6 +9,7 @@ a URI. Resolve: ``bw get password <id>``.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import os
@@ -87,6 +88,63 @@ class BitwardenLoginBackend(LoginBackend):
                 raise UnlockRequired(self)
             raise RuntimeError(f"bw failed: {err[:200]}")
         return proc.stdout or ""
+
+    def project_identity(self) -> str:
+        """Account/server fingerprint, never the raw account identifier or email."""
+        status = json.loads(self._run("status"))
+        if (not isinstance(status, dict) or status.get("status") != "unlocked"
+                or not isinstance(status.get("userId"), str) or not status["userId"]
+                or not isinstance(status.get("serverUrl"), str) or not status["serverUrl"]):
+            raise RuntimeError("Bitwarden identity unavailable; unlock and sync again")
+        identity = json.dumps([status["serverUrl"], status["userId"]], separators=(",", ":"))
+        return hashlib.sha256(identity.encode("utf-8")).hexdigest()
+
+    def sync_project_sources(self) -> dict:
+        """Discover organization/collection labels through fixed CLI commands only."""
+        self._run("sync")
+        organizations = self._project_rows("organizations")
+        collections = self._project_rows("collections")
+        orgs = [{"id": row["id"], "label": row["name"]} for row in organizations]
+        known = {row["id"] for row in orgs}
+        cols = [{"id": row["id"], "label": row["name"], "organization_id": row["organizationId"]}
+                for row in collections if row.get("organizationId") in known]
+        return {"organizations": orgs, "collections": cols}
+
+    def _project_rows(self, resource: str) -> list[dict]:
+        raw = json.loads(self._run("list", resource))
+        if not isinstance(raw, list) or any(
+                not isinstance(row, dict) or not isinstance(row.get("id"), str) or not row["id"]
+                or not isinstance(row.get("name"), str) for row in raw):
+            raise RuntimeError("Invalid Bitwarden metadata list")
+        return raw
+
+    def sync_project_items(self, selection: dict) -> list[dict[str, str]]:
+        """Project only selected-source metadata; never rely on CLI filter combinations."""
+        raw = json.loads(self._run("list", "items"))
+        if not isinstance(raw, list):
+            raise RuntimeError("Invalid Bitwarden item list")
+        kinds = {1: "login", 2: "secure_note", 3: "card", 4: "identity", 5: "ssh_key"}
+        items = []
+        for item in raw:
+            if not isinstance(item, dict):
+                raise RuntimeError("Invalid Bitwarden item")
+            organization = item.get("organizationId")
+            if selection["personal"]:
+                if organization is not None:
+                    continue
+            elif organization != selection["organization_id"]:
+                continue
+            collection = selection["collection_id"]
+            memberships = item.get("collectionIds")
+            if collection is not None and (not isinstance(memberships, list) or collection not in memberships):
+                continue
+            item_id, label, kind = item.get("id"), item.get("name"), kinds.get(item.get("type"))
+            if item.get("deletedDate") or kind is None:
+                continue
+            if not isinstance(item_id, str) or not item_id or not isinstance(label, str):
+                raise RuntimeError("Invalid Bitwarden item metadata")
+            items.append({"id": f"{self.prefix}{item_id}", "label": label, "kind": kind})
+        return items
 
     def list_items(self) -> list[VaultItemMeta]:
         if not self.is_unlocked():

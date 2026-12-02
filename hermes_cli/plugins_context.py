@@ -419,6 +419,41 @@ class PluginContext(PluginCapabilityCtxMixin, PluginIdleTaskCtxMixin):
         from hermes_cli.plugins_injection import inject_plugin_message
         return inject_plugin_message(self, content, role, session_key=session_key, origin=origin)
 
+    def _project_command_owner_matches(self) -> bool:
+        """Never lend another profile's plugin consent to this turn's broker scope."""
+        from hermes_cli.plugins_loader import PluginHomeMoved
+        from hermes_constants import hermes_home_key
+        try:
+            return hermes_home_key(self._manager.owner_home) == hermes_home_key()
+        except PluginHomeMoved:
+            return False
+
+    def list_project_secrets(self) -> dict[str, Any]:
+        """List approved project secret metadata (opaque ``id``, ``label``, ``kind``), never values.
+        The host broker derives project/session/profile scope from the live calling turn.
+        Requires an in-process plugin and matching owner profile; no identity arguments are accepted.
+        """
+        if not self._project_command_owner_matches():
+            return {"success": False, "items": [], "error": "Plugin owner profile does not match the calling profile"}
+        from agent.vault_backends.project_commands.service import list_project_secrets
+        return list_project_secrets(self.plugin_id)
+
+    def run_secret_command(
+        self, command: str, bindings: dict[str, str], *,
+        workdir: str | None = None, timeout=30,
+    ) -> dict[str, Any]:
+        """Run a project-scoped command with env-name → opaque-item-id bindings via the host broker.
+        Requires explicit ``settings.allow_host_execution: true`` (default off); ``require_sandbox``
+        refuses execution until a sandbox is supported. POSIX local host only, not hard isolation.
+        Returns status and filtered stdout/stderr, never raw credentials; redaction is best effort.
+        """
+        if not self._project_command_owner_matches():
+            return {"success": False, "exit_code": None, "timed_out": False, "cancelled": False,
+                    "output_withheld": True, "stdout": "", "stderr": "",
+                    "error": "Plugin owner profile does not match the calling profile"}
+        from agent.vault_backends.project_commands.service import run_secret_command
+        return run_secret_command(self.plugin_id, command, bindings, workdir=workdir, timeout=timeout)
+
     def session_cwd(self) -> str:
         """The calling session's recorded cwd, never the gateway's own (``plugin_session``)."""
         from hermes_cli.plugin_session import context_cwd

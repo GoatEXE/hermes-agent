@@ -60,6 +60,70 @@ def _(rid, params: dict) -> dict:
         return _err(rid, 5095, str(e))
 
 
+@method("vault.bitwarden.items")
+@_profile_scoped
+def _(rid, params: dict) -> dict:
+    from agent.vault_backends.project_access import cached_items
+
+    try:
+        return _ok(rid, cached_items())
+    except Exception:  # health: allow BLE001 -- privacy boundary: CLI/parse exceptions may embed secret output; return a fixed error without logging payloads
+        return _err(rid, 5095, "Bitwarden metadata unavailable")
+
+
+@method("vault.bitwarden.sync")
+@_profile_scoped
+def _(rid, params: dict) -> dict:
+    from agent.vault_backends.project_access import sync_items
+    from tui_gateway.contracts.profiles_vault_complete_foreign_subagents import BitwardenSyncParams
+
+    try:
+        request = BitwardenSyncParams.model_validate(params)
+        selection = request.selection.model_dump() if request.selection is not None else None
+        return _ok(rid, sync_items(selection, selection_supplied="selection" in request.model_fields_set))
+    except Exception:  # health: allow BLE001 -- privacy boundary: CLI/parse exceptions may embed secret output; return a fixed error without logging payloads
+        return _err(rid, 5095, "Bitwarden sync failed; check the CLI account, unlock, and try again")
+
+
+@method("vault.project_access.list")
+@_profile_scoped
+def _(rid, params: dict) -> dict:
+    from agent.vault_backends.project_access import list_access
+    from tui_gateway.contracts.profiles_vault_complete_foreign_subagents import ProjectAccessListParams
+
+    try:
+        request = ProjectAccessListParams.model_validate(params)
+        return _ok(rid, list_access(request.project_id))
+    except Exception:  # health: allow BLE001 -- privacy boundary: CLI/parse exceptions may embed secret output; return a fixed error without logging payloads
+        return _err(rid, 5095, "Project access unavailable; check the project, Bitwarden account, and unlock state")
+
+
+@method("vault.project_access.set")
+@_profile_scoped
+def _(rid, params: dict) -> dict:
+    from agent.vault_backends.project_access import set_access
+    from tui_gateway.contracts.profiles_vault_complete_foreign_subagents import ProjectAccessSetParams
+
+    try:
+        request = ProjectAccessSetParams.model_validate(params)
+        return _ok(rid, set_access(request.project_id, request.item_id, request.enabled))
+    except Exception:  # health: allow BLE001 -- privacy boundary: CLI/parse exceptions may embed secret output; return a fixed error without logging payloads
+        return _err(rid, 5095, "Project access update failed; check the project, unlock Bitwarden, and sync again")
+
+
+@method("vault.project_access.test")
+@_profile_scoped
+def _(rid, params: dict) -> dict:
+    from agent.vault_backends.project_probe import local_auth_probe
+    from tui_gateway.contracts.profiles_vault_complete_foreign_subagents import ProjectAccessTestParams
+
+    try:
+        request = ProjectAccessTestParams.model_validate(params)
+        return _ok(rid, local_auth_probe(request.project_id, request.item_id))
+    except Exception:  # health: allow BLE001 -- privacy boundary: process/JSON failures can contain passwords; never log or return exception text or traceback
+        return _err(rid, 5095, "Local authentication diagnostic denied; check project access, source, and unlock state")
+
+
 @method("vault.sources")
 @_profile_scoped
 def _(rid, params: dict) -> dict:
@@ -227,8 +291,8 @@ def _(rid, params: dict) -> dict:
 def register(server) -> None:
     """Bind this module's handlers onto ``server``'s globals and registry."""
     _registry.install(server)
-    # ``vault.preview.fill`` round-trips page scripts through the renderer; ``vault.list`` can now
-    # prepare the real-profile snapshot and launch Chrome (up to ~30 s) the first time the browser
-    # login source is listed. Both must run on the RPC pool, never the socket's ordered request
-    # reader, or they hold later requests — Stop included — behind that work.
-    server._LONG_HANDLERS = server._LONG_HANDLERS | {"vault.preview.fill", "vault.list"}
+    # Browser fills and manager CLI calls must never hold the socket's ordered request reader;
+    # later requests (including Stop) need to remain responsive while those round trips run.
+    server._LONG_HANDLERS = server._LONG_HANDLERS | {
+        "vault.preview.fill", "vault.list", "vault.bitwarden.sync", "vault.project_access.list", "vault.project_access.set",
+        "vault.project_access.test"}

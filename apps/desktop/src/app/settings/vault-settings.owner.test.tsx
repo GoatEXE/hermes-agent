@@ -23,6 +23,14 @@ vi.mock('@/store/gateway', async importActual => ({
   ) => {
     calls.push({ method, params: params ?? {}, profile })
 
+    if (
+      method.startsWith('vault.bitwarden.') ||
+      method.startsWith('vault.project_access.') ||
+      method === 'projects.list'
+    ) {
+      return Promise.reject(Object.assign(new Error('Method not found'), { code: -32601 }))
+    }
+
     return respond(profile, method)
   }
 }))

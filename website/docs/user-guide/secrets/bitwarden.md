@@ -1,5 +1,13 @@
 # Bitwarden Secrets Manager
 
+Looking for the **Password Manager** (`bw`) integration in Settings → Passwords & Logins?
+Its [project-access grants, local diagnostic and optional command broker](../../developer-guide/bitwarden-project-access.md)
+are separate from this Secrets Manager (`bws`) startup integration. The diagnostic
+confirms password retrieval and internal use only, not remote credential validity.
+Project grants alone do not enable shell execution: the separate command plugin also
+requires explicit host-execution opt-in. Its output filtering is not a strict guarantee
+against a command deliberately exposing a secret.
+
 Pull API keys from [Bitwarden Secrets Manager](https://bitwarden.com/products/secrets-manager/) at process startup instead of storing them in plaintext inside `~/.hermes/.env`. One bootstrap secret (a machine-account access token) replaces N per-provider keys, and rotating a credential becomes a single change in the Bitwarden web app.
 
 ## How it works

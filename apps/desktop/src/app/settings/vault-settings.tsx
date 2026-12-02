@@ -1,6 +1,6 @@
 import { useStore } from '@nanostores/react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { Fragment, useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { useSearchParams } from 'react-router'
 
 import { Button } from '@/components/ui/button'
@@ -27,6 +27,7 @@ import { notify, notifyError } from '@/store/notifications'
 import { $gatewayState } from '@/store/session'
 import { $settingsScopeProfile } from '@/store/settings-scope'
 
+import { BitwardenProjectAccess } from './bitwarden-project-access'
 import { CONTROL_TEXT } from './constants'
 import { ListRow, Pill, SectionHeading, SettingsContent } from './primitives'
 import { SettingsProfileScope } from './profile-scope'
@@ -475,72 +476,82 @@ export function VaultSettings({ subpage }: VaultSettingsProps = {}) {
             {v.sources.blurb}
           </p>
           {externalSources.map(source => (
-            <ListRow
-              action={
-                <span className="flex items-center justify-end gap-2">
-                  {source.enabled &&
-                    (source.unlocked ? (
-                      <Button
-                        className="gap-1.5"
-                        disabled={lockSource.isPending}
-                        onClick={() => lockSource.mutate(source.name)}
-                        size="sm"
-                        type="button"
-                        variant="ghost"
-                      >
-                        <Lock className="size-3.5" />
-                        {v.sources.lock}
-                      </Button>
-                    ) : (
-                      <Button
-                        className="gap-1.5"
-                        onClick={() => setUnlockTarget(source)}
-                        size="sm"
-                        type="button"
-                        variant="outline"
-                      >
-                        <KeyRound className="size-3.5" />
-                        {v.sources.unlock}
-                      </Button>
-                    ))}
-                  {source.installed && (
-                    <Switch
-                      aria-label={source.display_name}
-                      checked={source.enabled}
-                      disabled={setSourceEnabled.isPending}
-                      onCheckedChange={enabled => {
-                        triggerHaptic('selection')
-                        setSourceEnabled.mutate({ name: source.name, enabled })
-                      }}
-                    />
-                  )}
-                </span>
-              }
-              description={
-                !source.installed
-                  ? v.sources.notInstalled(source.display_name)
-                  : source.enabled
-                    ? source.unlocked
-                      ? v.sources.unlockedDesc
-                      : v.sources.lockedDesc
-                    : v.sources.disabledDesc
-              }
-              key={source.name}
-              title={
-                <span className="flex items-center gap-2">
-                  <span>{source.display_name}</span>
-                  <Pill tone={source.enabled && source.unlocked ? 'primary' : 'muted'}>
-                    {!source.installed
-                      ? v.sources.statusNotDetected
-                      : !source.enabled
-                        ? v.sources.statusOff
-                        : source.unlocked
-                          ? v.sources.statusUnlocked
-                          : v.sources.statusLocked}
-                  </Pill>
-                </span>
-              }
-            />
+            <Fragment key={source.name}>
+              <ListRow
+                action={
+                  <span className="flex items-center justify-end gap-2">
+                    {source.enabled &&
+                      (source.unlocked ? (
+                        <Button
+                          className="gap-1.5"
+                          disabled={lockSource.isPending}
+                          onClick={() => lockSource.mutate(source.name)}
+                          size="sm"
+                          type="button"
+                          variant="ghost"
+                        >
+                          <Lock className="size-3.5" />
+                          {v.sources.lock}
+                        </Button>
+                      ) : (
+                        <Button
+                          className="gap-1.5"
+                          onClick={() => setUnlockTarget(source)}
+                          size="sm"
+                          type="button"
+                          variant="outline"
+                        >
+                          <KeyRound className="size-3.5" />
+                          {v.sources.unlock}
+                        </Button>
+                      ))}
+                    {source.installed && (
+                      <Switch
+                        aria-label={source.display_name}
+                        checked={source.enabled}
+                        disabled={setSourceEnabled.isPending}
+                        onCheckedChange={enabled => {
+                          triggerHaptic('selection')
+                          setSourceEnabled.mutate({ name: source.name, enabled })
+                        }}
+                      />
+                    )}
+                  </span>
+                }
+                description={
+                  !source.installed
+                    ? v.sources.notInstalled(source.display_name)
+                    : source.enabled
+                      ? source.unlocked
+                        ? v.sources.unlockedDesc
+                        : v.sources.lockedDesc
+                      : v.sources.disabledDesc
+                }
+                title={
+                  <span className="flex items-center gap-2">
+                    <span>{source.display_name}</span>
+                    <Pill tone={source.enabled && source.unlocked ? 'primary' : 'muted'}>
+                      {!source.installed
+                        ? v.sources.statusNotDetected
+                        : !source.enabled
+                          ? v.sources.statusOff
+                          : source.unlocked
+                            ? v.sources.statusUnlocked
+                            : v.sources.statusLocked}
+                    </Pill>
+                  </span>
+                }
+              />
+              {source.name === 'bitwarden' && (
+                <BitwardenProjectAccess
+                  connectionId={connectionId}
+                  key={owner}
+                  online={gatewayState === 'open'}
+                  scopeProfile={scopeProfile}
+                  source={source}
+                />
+              )}
+            </Fragment>
           ))}
         </>
       )}

@@ -4471,6 +4471,42 @@
       }
     },
     {
+      "name": "vault.bitwarden.items",
+      "summary": "Read cached projected Bitwarden metadata without invoking the CLI; identity is a fingerprint or null.",
+      "params": [
+        {
+          "name": "params",
+          "schema": {
+            "$ref": "#/components/schemas/ProfileParams"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$ref": "#/components/schemas/BitwardenItemsResult"
+        }
+      }
+    },
+    {
+      "name": "vault.bitwarden.sync",
+      "summary": "Explicitly sync Bitwarden Password Manager metadata for staged project grants; never returns secrets.",
+      "params": [
+        {
+          "name": "params",
+          "schema": {
+            "$ref": "#/components/schemas/BitwardenSyncParams"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$ref": "#/components/schemas/BitwardenItemsResult"
+        }
+      }
+    },
+    {
       "name": "vault.list",
       "summary": "Metadata-only listing across the local vault and every unlocked password manager.",
       "params": [
@@ -4521,6 +4557,60 @@
         "name": "result",
         "schema": {
           "$ref": "#/components/schemas/VaultPreviewFillResult"
+        }
+      }
+    },
+    {
+      "name": "vault.project_access.list",
+      "summary": "List project grants after verifying the current Bitwarden identity; only the fixed local diagnostic consumes grants.",
+      "params": [
+        {
+          "name": "params",
+          "schema": {
+            "$ref": "#/components/schemas/ProjectAccessListParams"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$ref": "#/components/schemas/ProjectAccessResult"
+        }
+      }
+    },
+    {
+      "name": "vault.project_access.set",
+      "summary": "Grant or revoke identity-bound project access for a cached item; grants enable only the fixed local diagnostic.",
+      "params": [
+        {
+          "name": "params",
+          "schema": {
+            "$ref": "#/components/schemas/ProjectAccessSetParams"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$ref": "#/components/schemas/ProjectAccessResult"
+        }
+      }
+    },
+    {
+      "name": "vault.project_access.test",
+      "summary": "Confirm granted login password retrieval and internal use only; not remote credential validity.",
+      "params": [
+        {
+          "name": "params",
+          "schema": {
+            "$ref": "#/components/schemas/ProjectAccessTestParams"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$ref": "#/components/schemas/ProjectAccessTestResult"
         }
       }
     },
@@ -7524,6 +7614,198 @@
           "user_code"
         ],
         "title": "BillingStepUpVerificationPayload",
+        "type": "object"
+      },
+      "BitwardenCollection": {
+        "additionalProperties": false,
+        "properties": {
+          "id": {
+            "title": "Id",
+            "type": "string"
+          },
+          "label": {
+            "title": "Label",
+            "type": "string"
+          },
+          "organization_id": {
+            "title": "Organization Id",
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "label",
+          "organization_id"
+        ],
+        "title": "BitwardenCollection",
+        "type": "object"
+      },
+      "BitwardenItemsResult": {
+        "additionalProperties": false,
+        "properties": {
+          "items": {
+            "items": {
+              "$ref": "#/components/schemas/BitwardenProjectItem"
+            },
+            "title": "Items",
+            "type": "array"
+          },
+          "identity": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Identity"
+          },
+          "organizations": {
+            "items": {
+              "$ref": "#/components/schemas/BitwardenOrganization"
+            },
+            "title": "Organizations",
+            "type": "array"
+          },
+          "collections": {
+            "items": {
+              "$ref": "#/components/schemas/BitwardenCollection"
+            },
+            "title": "Collections",
+            "type": "array"
+          },
+          "selection": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/BitwardenSelection"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "required": [
+          "items",
+          "identity",
+          "organizations",
+          "collections",
+          "selection"
+        ],
+        "title": "BitwardenItemsResult",
+        "type": "object"
+      },
+      "BitwardenOrganization": {
+        "additionalProperties": false,
+        "properties": {
+          "id": {
+            "title": "Id",
+            "type": "string"
+          },
+          "label": {
+            "title": "Label",
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "label"
+        ],
+        "title": "BitwardenOrganization",
+        "type": "object"
+      },
+      "BitwardenProjectItem": {
+        "additionalProperties": false,
+        "description": "Explicitly projected metadata; never a raw CLI item.",
+        "properties": {
+          "id": {
+            "title": "Id",
+            "type": "string"
+          },
+          "label": {
+            "title": "Label",
+            "type": "string"
+          },
+          "kind": {
+            "title": "Kind",
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "label",
+          "kind"
+        ],
+        "title": "BitwardenProjectItem",
+        "type": "object"
+      },
+      "BitwardenSelection": {
+        "additionalProperties": false,
+        "properties": {
+          "organization_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Organization Id"
+          },
+          "collection_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Collection Id"
+          },
+          "personal": {
+            "title": "Personal",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "organization_id",
+          "collection_id",
+          "personal"
+        ],
+        "title": "BitwardenSelection",
+        "type": "object"
+      },
+      "BitwardenSyncParams": {
+        "additionalProperties": false,
+        "properties": {
+          "profile": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Profile"
+          },
+          "selection": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/BitwardenSelection"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null
+          }
+        },
+        "title": "BitwardenSyncParams",
         "type": "object"
       },
       "BotDeliveryListParams": {
@@ -32691,6 +32973,136 @@
           "asset"
         ],
         "title": "ProfilesSetAssetResult",
+        "type": "object"
+      },
+      "ProjectAccessListParams": {
+        "additionalProperties": false,
+        "properties": {
+          "profile": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Profile"
+          },
+          "project_id": {
+            "title": "Project Id",
+            "type": "string"
+          }
+        },
+        "required": [
+          "project_id"
+        ],
+        "title": "ProjectAccessListParams",
+        "type": "object"
+      },
+      "ProjectAccessResult": {
+        "additionalProperties": false,
+        "properties": {
+          "item_ids": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Item Ids",
+            "type": "array"
+          }
+        },
+        "required": [
+          "item_ids"
+        ],
+        "title": "ProjectAccessResult",
+        "type": "object"
+      },
+      "ProjectAccessSetParams": {
+        "additionalProperties": false,
+        "properties": {
+          "profile": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Profile"
+          },
+          "project_id": {
+            "title": "Project Id",
+            "type": "string"
+          },
+          "item_id": {
+            "title": "Item Id",
+            "type": "string"
+          },
+          "enabled": {
+            "title": "Enabled",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "project_id",
+          "item_id",
+          "enabled"
+        ],
+        "title": "ProjectAccessSetParams",
+        "type": "object"
+      },
+      "ProjectAccessTestParams": {
+        "additionalProperties": false,
+        "properties": {
+          "profile": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Profile"
+          },
+          "project_id": {
+            "title": "Project Id",
+            "type": "string"
+          },
+          "item_id": {
+            "title": "Item Id",
+            "type": "string"
+          }
+        },
+        "required": [
+          "project_id",
+          "item_id"
+        ],
+        "title": "ProjectAccessTestParams",
+        "type": "object"
+      },
+      "ProjectAccessTestResult": {
+        "additionalProperties": false,
+        "properties": {
+          "success": {
+            "title": "Success",
+            "type": "boolean"
+          },
+          "operation": {
+            "const": "local_auth_probe",
+            "title": "Operation",
+            "type": "string"
+          }
+        },
+        "required": [
+          "success",
+          "operation"
+        ],
+        "title": "ProjectAccessTestResult",
         "type": "object"
       },
       "ProjectFacts": {

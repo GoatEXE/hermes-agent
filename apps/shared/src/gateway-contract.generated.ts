@@ -2413,6 +2413,59 @@ export interface VaultItem {
   allowed_origins?: string[] | null
   backend: string
 }
+export interface BitwardenSyncParams {
+  profile?: string | null
+  selection?: BitwardenSelection | null
+}
+export interface BitwardenSelection {
+  organization_id: string | null
+  collection_id: string | null
+  personal: boolean
+}
+export interface BitwardenItemsResult {
+  items: BitwardenProjectItem[]
+  identity: string | null
+  organizations: BitwardenOrganization[]
+  collections: BitwardenCollection[]
+  selection: BitwardenSelection | null
+}
+/** Explicitly projected metadata; never a raw CLI item. */
+export interface BitwardenProjectItem {
+  id: string
+  label: string
+  kind: string
+}
+export interface BitwardenOrganization {
+  id: string
+  label: string
+}
+export interface BitwardenCollection {
+  id: string
+  label: string
+  organization_id: string
+}
+export interface ProjectAccessTestParams {
+  profile?: string | null
+  project_id: string
+  item_id: string
+}
+export interface ProjectAccessTestResult {
+  success: boolean
+  operation: 'local_auth_probe'
+}
+export interface ProjectAccessListParams {
+  profile?: string | null
+  project_id: string
+}
+export interface ProjectAccessResult {
+  item_ids: string[]
+}
+export interface ProjectAccessSetParams {
+  profile?: string | null
+  project_id: string
+  item_id: string
+  enabled: boolean
+}
 export interface VaultSourcesResult {
   sources?: VaultSource[]
 }
@@ -6954,12 +7007,22 @@ export interface RpcMethods {
   'usage.bars': { params: ProfileParams; result: UsageModel }
   /** Add a login / payment / address item to the local vault. */
   'vault.add': { params: VaultAddParams; result: VaultAddResult }
+  /** Read cached projected Bitwarden metadata without invoking the CLI; identity is a fingerprint or null. */
+  'vault.bitwarden.items': { params: ProfileParams; result: BitwardenItemsResult }
+  /** Explicitly sync Bitwarden Password Manager metadata for staged project grants; never returns secrets. */
+  'vault.bitwarden.sync': { params: BitwardenSyncParams; result: BitwardenItemsResult }
   /** Metadata-only listing across the local vault and every unlocked password manager. */
   'vault.list': { params: ProfileParams; result: VaultListResult }
   /** Forget a manager's session token (every manager when no name is given). */
   'vault.lock': { params: VaultLockParams; result: VaultLockResult }
   /** Fill a saved login into the in-app browser tab the renderer pinned (never submits). */
   'vault.preview.fill': { params: VaultPreviewFillParams; result: VaultPreviewFillResult }
+  /** List project grants after verifying the current Bitwarden identity; only the fixed local diagnostic consumes grants. */
+  'vault.project_access.list': { params: ProjectAccessListParams; result: ProjectAccessResult }
+  /** Grant or revoke identity-bound project access for a cached item; grants enable only the fixed local diagnostic. */
+  'vault.project_access.set': { params: ProjectAccessSetParams; result: ProjectAccessResult }
+  /** Confirm granted login password retrieval and internal use only; not remote credential validity. */
+  'vault.project_access.test': { params: ProjectAccessTestParams; result: ProjectAccessTestResult }
   /** Remove a local vault item by id. */
   'vault.remove': { params: VaultRemoveParams; result: VaultRemoveResult }
   /** Enable or disable an external password manager (disabling also locks it). */
@@ -7239,9 +7302,14 @@ export const RPC_METHODS = [
   'toolsets.list',
   'usage.bars',
   'vault.add',
+  'vault.bitwarden.items',
+  'vault.bitwarden.sync',
   'vault.list',
   'vault.lock',
   'vault.preview.fill',
+  'vault.project_access.list',
+  'vault.project_access.set',
+  'vault.project_access.test',
   'vault.remove',
   'vault.source.set',
   'vault.sources',

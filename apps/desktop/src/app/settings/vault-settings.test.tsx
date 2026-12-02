@@ -17,6 +17,14 @@ vi.mock('@/store/gateway', async importActual => ({
   requestGatewayForAgent: (...args: [null | string, string, string, Record<string, unknown>?, ...unknown[]]) => {
     requestGatewayForAgent(...args)
 
+    if (
+      args[2].startsWith('vault.bitwarden.') ||
+      args[2].startsWith('vault.project_access.') ||
+      args[2] === 'projects.list'
+    ) {
+      return Promise.reject(Object.assign(new Error('Method not found'), { code: -32601 }))
+    }
+
     return requestGateway(args[2], args[3] ?? {})
   }
 }))

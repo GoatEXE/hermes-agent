@@ -484,6 +484,79 @@ method("vault.list", params=ProfileParams, result=VaultListResult,
        doc="Metadata-only listing across the local vault and every unlocked password manager.")
 
 
+class BitwardenProjectItem(Result):
+    """Explicitly projected metadata; never a raw CLI item."""
+
+    id: str
+    label: str
+    kind: str
+
+
+class BitwardenOrganization(Result):
+    id: str
+    label: str
+
+
+class BitwardenCollection(BitwardenOrganization):
+    organization_id: str
+
+
+class BitwardenSelection(Result):
+    organization_id: str | None
+    collection_id: str | None
+    personal: bool = Field(strict=True)
+
+
+class BitwardenSyncParams(ProfileParams):
+    selection: BitwardenSelection | None = None
+
+
+class BitwardenItemsResult(Result):
+    items: list[BitwardenProjectItem]
+    identity: str | None
+    organizations: list[BitwardenOrganization]
+    collections: list[BitwardenCollection]
+    selection: BitwardenSelection | None
+
+
+method("vault.bitwarden.sync", params=BitwardenSyncParams, result=BitwardenItemsResult,
+       doc="Explicitly sync Bitwarden Password Manager metadata for staged project grants; never returns secrets.")
+method("vault.bitwarden.items", params=ProfileParams, result=BitwardenItemsResult,
+       doc="Read cached projected Bitwarden metadata without invoking the CLI; identity is a fingerprint or null.")
+
+
+class ProjectAccessListParams(ProfileParams):
+    project_id: str
+
+
+class ProjectAccessSetParams(ProjectAccessListParams):
+    item_id: str
+    enabled: bool = Field(strict=True)
+
+
+class ProjectAccessTestParams(ProjectAccessListParams):
+    item_id: str
+
+
+class ProjectAccessTestResult(Result):
+    success: bool
+    operation: Literal["local_auth_probe"]
+
+
+method("vault.project_access.test", params=ProjectAccessTestParams, result=ProjectAccessTestResult,
+       doc="Confirm granted login password retrieval and internal use only; not remote credential validity.")
+
+
+class ProjectAccessResult(Result):
+    item_ids: list[str]
+
+
+method("vault.project_access.list", params=ProjectAccessListParams, result=ProjectAccessResult,
+       doc="List project grants after verifying the current Bitwarden identity; only the fixed local diagnostic consumes grants.")
+method("vault.project_access.set", params=ProjectAccessSetParams, result=ProjectAccessResult,
+       doc="Grant or revoke identity-bound project access for a cached item; grants enable only the fixed local diagnostic.")
+
+
 class VaultSource(Result):
     name: str
     display_name: str

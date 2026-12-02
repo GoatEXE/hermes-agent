@@ -16,6 +16,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Iterable, List, Optional
 
+from agent.vault_backends.project_commands.leases import for_home
 from hermes_cli.sqlite_util import add_column_if_missing as _add_column_if_missing, open_db, write_txn
 from hermes_constants import get_hermes_home
 
@@ -360,7 +361,9 @@ def set_primary(conn: sqlite3.Connection, project_id: str, path: str) -> bool:
 
 
 def archive_project(conn: sqlite3.Connection, project_id: str) -> bool:
-    return _execute_rowcount(conn, "UPDATE projects SET archived = 1 WHERE id = ?", (project_id,)) > 0
+    home = Path(conn.execute("PRAGMA database_list").fetchone()[2]).parent
+    with for_home(home).revoking():
+        return _execute_rowcount(conn, "UPDATE projects SET archived = 1 WHERE id = ?", (project_id,)) > 0
 
 
 def restore_project(conn: sqlite3.Connection, project_id: str) -> bool:
@@ -369,7 +372,9 @@ def restore_project(conn: sqlite3.Connection, project_id: str) -> bool:
 
 def delete_project(conn: sqlite3.Connection, project_id: str) -> bool:
     """Hard-delete a project and its folders (cascade)."""
-    return _execute_rowcount(conn, "DELETE FROM projects WHERE id = ?", (project_id,)) > 0
+    home = Path(conn.execute("PRAGMA database_list").fetchone()[2]).parent
+    with for_home(home).revoking():
+        return _execute_rowcount(conn, "DELETE FROM projects WHERE id = ?", (project_id,)) > 0
 
 
 # --- Active-project pointer + discovery policy (project_meta KV) --------------

@@ -23,8 +23,11 @@ from __future__ import annotations
 
 import threading
 import time
+from contextlib import ExitStack
 from dataclasses import dataclass, field
 from typing import Callable, Dict, NamedTuple, Optional
+
+from agent.vault_backends.project_commands.leases import all_registries, for_home
 
 _IDLE_TTL_S = 30 * 60
 
@@ -210,9 +213,9 @@ def _token_store() -> _TokenOps:
 _tokens = _token_store()
 
 
-def get_session_token(backend: str) -> Optional[str]:
-    """Token for a real manager call; refreshes the idle timer."""
-    return _tokens.live(_key(backend), True)
+def get_session_token(backend: str, *, touch: bool = True) -> Optional[str]:
+    """Token for a manager call; non-touching probes must not prolong unlock authority."""
+    return _tokens.live(_key(backend), touch)
 
 
 def begin_unlock(backend: str) -> int:
@@ -222,22 +225,33 @@ def begin_unlock(backend: str) -> int:
 
 def store_session_token(backend: str, token: str, generation: Optional[int] = None) -> bool:
     """Commit an unlock. Returns False (and drops the token) when a Lock happened since ``begin_unlock``."""
-    return _tokens.commit(_key(backend), token, generation, get_current_session_id())
+    # Admission already holds the registry guard while probing the backend. Keep
+    # that same registry -> token-store lock order, and never await child cleanup
+    # while holding the token lock (cancellation may probe the current token).
+    with for_home().revoking():
+        return _tokens.commit(_key(backend), token, generation, get_current_session_id())
 
 
 def lock(backend: Optional[str] = None) -> None:
     """Forget the current profile's session for one backend (or all of them when None)."""
-    _tokens.lock_profile(_key("")[0], backend)
+    with for_home().revoking():
+        _tokens.lock_profile(_key("")[0], backend)
 
 
 def release_session(session_id: str) -> None:
     """A gateway session ended: drop only the tokens that session unlocked."""
-    _tokens.release(session_id)
+    with ExitStack() as stack:
+        for registry in all_registries():
+            stack.enter_context(registry.revoking(session_id))
+        _tokens.release(session_id)
 
 
 def lock_all_profiles() -> None:
     """Process shutdown: drop every token."""
-    _tokens.lock_everything()
+    with ExitStack() as stack:
+        for registry in all_registries():
+            stack.enter_context(registry.revoking())
+        _tokens.lock_everything()
 
 
 def is_unlocked(backend: str) -> bool:

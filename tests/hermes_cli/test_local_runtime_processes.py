@@ -10,6 +10,8 @@ import time
 import psutil
 import pytest
 
+from tests.waiting import wait_until
+
 
 _SCRIPT = r'''
 import json, os, subprocess, sys, time
@@ -535,6 +537,9 @@ def test_historical_terminated_member_requires_lifetime_proof(monkeypatch, track
         job.assign(child)
         child.kill()
         child.wait(timeout=10)
+        # Process signaling and job accounting update independently. Establish the
+        # historical-member fixture before testing the immediate cleanup barrier.
+        assert wait_until(lambda: _windows_job_probe(job)['active'] == 1, timeout=10)
         before = _windows_job_probe(job)
         assert before['total'] == 2 and before['active'] == 1
         original_wait = job._api.WaitForSingleObject

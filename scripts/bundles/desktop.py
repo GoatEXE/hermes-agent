@@ -99,8 +99,14 @@ def _build_prepared(prepared, builder_args: list[str], variant: str | None) -> N
         env["HERMES_RELEASE_EPOCH"] = str(request.release_epoch)
     desktop = repo / "apps/desktop"
     targets = {"win32": ["--win", "msix"], "darwin": ["--mac", "dmg", "zip"], "linux": ["--linux", "AppImage"]}[sys.platform]
+    distribution_args = []
+    if request.distribution is not None:
+        from scripts.bundles.distribution.packaging import distribution_arguments, distribution_plans
+
+        targets = list(distribution_plans(request.target)[0][1])
+        distribution_args = distribution_arguments(request)
     package_args = ["--prepared", str(prepared.packager), "--native-deps", str(prepared.native),
-                    *targets, f"-c.extraMetadata.version={request.version}"]
+                    *distribution_args, *targets, f"-c.extraMetadata.version={request.version}"]
     run([node, "scripts/run-electron-builder.mjs", "--validate-only", *package_args, *builder_args],
         cwd=desktop, env=env)
     run([node, "scripts/build/node-deps.mjs", "--source", str(repo), "--reuse", "--no-install",
@@ -123,6 +129,12 @@ def _build_prepared(prepared, builder_args: list[str], variant: str | None) -> N
             raise RuntimeError("prepared payload assembly failed")
     from scripts.bundles.desktop_prepare import require_source
     require_source(repo, request.commit)
+    if request.distribution is not None:
+        from scripts.bundles.distribution.packaging import package_distribution
+
+        package_distribution(prepared, env, icons)
+        require_source(repo, request.commit)
+        return
     # The admitted checkout stays clean across the whole build: packaging reads
     # its artwork from the workspace, so the render lives there only while
     # electron-builder holds it, and the final check proves it was handed back.
@@ -154,6 +166,7 @@ def main() -> None:
                              "version comes from the target pyproject, no tag is referenced")
     parser.add_argument("--release-commit", help="Admitted commit for a stable tag not created until green")
     parser.add_argument("--channel-request", type=Path, help="Immutable admitted channel request JSON")
+    parser.add_argument("--distribution-config", type=Path, help="Admitted GitHub Releases distribution JSON")
     parser.add_argument("--variant", choices=["bundled", "store", "light"])
     parser.add_argument("--repo", type=Path, default=ROOT)
     parser.add_argument("--work", type=Path)
@@ -167,7 +180,7 @@ def main() -> None:
     builder_args = [v for v in args.builder_args if v != "--"]
     try:
         if args.prepared:
-            if (args.tag or args.commit_build or args.release_commit or args.channel_request
+            if (args.tag or args.commit_build or args.release_commit or args.channel_request or args.distribution_config
                     or args.prepare_only or args.work or args.cache or args.clean):
                 parser.error("--prepared supplies the complete build request")
             build_prepared(args.prepared, builder_args, args.variant)
@@ -181,7 +194,8 @@ def main() -> None:
                                           bundle_env=decode(os.environ.get("HERMES_BUNDLE_ENV_JSON", "")),
                                           channel_request=json.loads(args.channel_request.read_text(encoding="utf-8-sig"))
                                           if args.channel_request else None,
-                                          release_commit=args.release_commit)
+                                          release_commit=args.release_commit,
+                                          distribution_config=args.distribution_config)
             if args.prepare_only and builder_args:
                 parser.error("builder arguments belong to the build phase")
             result = prepare(request, clean=args.clean)

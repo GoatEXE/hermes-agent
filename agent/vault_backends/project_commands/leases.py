@@ -22,6 +22,7 @@ class Lease:
     session_id: str
     cancel: threading.Event = field(default_factory=threading.Event)
     done: threading.Event = field(default_factory=threading.Event)
+    cleanup_confirmed: bool = False
 
 
 class Registry:
@@ -33,23 +34,35 @@ class Registry:
 
     def add(self, lease: Lease) -> None:
         # Caller holds guard, including through Popen.
-        self._leases[:] = [entry for entry in self._leases if not entry.done.is_set()]
+        self._prune()
+        self._check_cleanup([entry for entry in self._leases if entry.done.is_set()])
         self._leases.append(lease)
+
+    def _prune(self) -> None:
+        self._leases[:] = [entry for entry in self._leases
+                           if not (entry.done.is_set() and entry.cleanup_confirmed)]
+
+    @staticmethod
+    def _check_cleanup(entries: list[Lease]) -> None:
+        if any(not entry.cleanup_confirmed for entry in entries):
+            raise RuntimeError("Secret command cleanup unconfirmed.")
 
     @contextmanager
     def revoking(self, session_id: str | None = None):
         with self.guard:
             self.generation += 1
-            targets = [entry for entry in self._leases if not entry.done.is_set()
-                       and (session_id is None or entry.session_id == session_id)]
+            self._prune()
+            targets = [entry for entry in self._leases
+                       if session_id is None or entry.session_id == session_id]
             for entry in targets:
                 entry.cancel.set()
             for entry in targets:
                 entry.done.wait()
+            self._check_cleanup(targets)
             try:
                 yield
             finally:
-                self._leases[:] = [entry for entry in self._leases if not entry.done.is_set()]
+                self._prune()
 
 
 _guard = threading.Lock()

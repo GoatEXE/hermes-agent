@@ -12,23 +12,20 @@ from contextlib import contextmanager
 
 from agent.vault_backends.project_access import _backend, _connection
 from agent.vault_backends.project_commands import authority, execution, leases, scope
+from agent.vault_backends.project_commands.environment import valid_delivery_name
 from approval import gate as command_approval
 from hermes_cli.config_backend import ConfigBackendUnavailable
 from tools import context, terminal_tool
 
 _DENIED = 'Secret command denied; check local session, plugin opt-in, project access, source, and unlock state'
-_RESERVED = {'PATH', 'HOME', 'USER', 'LOGNAME', 'LANG', 'TZ', 'SHELL', 'PWD', 'OLDPWD', 'ENV', 'IFS', 'CDPATH',
-             'SHELLOPTS', 'BASHOPTS', 'PS4', 'GLOBIGNORE', 'ZDOTDIR', 'PROMPT_COMMAND', 'SUDO_ASKPASS',
-             'SSH_ASKPASS', 'SSL_CERT_FILE', 'SSL_CERT_DIR', 'NODE_OPTIONS', 'PERL5OPT', 'RUBYOPT'}
-_PREFIXES = ('BASH', 'BW', 'OP_', 'LD', 'DYLD', 'PYTHON', 'TMP', 'TEMP', 'HERMES', 'XDG_', 'GIT_', 'LC_', 'ZSH')
+
 
 
 def _bindings(bindings) -> dict[str, str]:
     if not isinstance(bindings, dict) or not 1 <= len(bindings) <= 8:
         raise ValueError(_DENIED)
     for name, handle in bindings.items():
-        if (not isinstance(name, str) or re.fullmatch(r'[A-Z][A-Z0-9_]{0,63}', name) is None
-                or name in _RESERVED or name.startswith(_PREFIXES)
+        if (not valid_delivery_name(name)
                 or not isinstance(handle, str) or re.fullmatch(r'bw:[A-Za-z0-9][A-Za-z0-9_-]*', handle) is None):
             raise ValueError(_DENIED)
     return dict(bindings)
@@ -134,8 +131,11 @@ def run_secret_command(plugin_id, command, bindings, *, workdir=None, timeout=30
         try:
             result = execution.execute(command, bound.workdir, deliveries, timeout,
                                        admission=admission, cancelled=cancelled)
+            lease.cleanup_confirmed = result.pop('_cleanup_confirmed', False) is True
         finally:
             lease.done.set()
+        if not lease.cleanup_confirmed:
+            return _denied(cancelled=lease.cancel.is_set())
         with registry.guard:
             if cancelled():
                 return _denied(cancelled=True)

@@ -4,16 +4,19 @@ import { autoUpdater as nativeUpdater } from 'electron'
 import electronUpdater from 'electron-updater'
 import { SemVer } from 'semver'
 
+import type { DistributionConfig } from '../../distribution.cjs'
 import feedContract from '../../update-feed.cjs'
 
 import type { ChannelTarget } from './channel'
 import { verifyChannelDownload } from './channel-native'
 import { channelPublicBase } from './channel-protocol'
+import { configureDistributionUpdater, validateDistributionUpdate } from './distribution-policy'
 import { MacStrategy, type MacStrategyDeps, prepareMacInstall } from './mac'
 
 export interface MacClientDeps extends Omit<MacStrategyDeps, 'updater' | 'prepareInstall'> {
   light: boolean
   feedBaseUrl: string
+  distribution?: DistributionConfig
   /** Exact per-build metadata, not a moving channel directory. */
   feed?: { url: string; channel: string }
   log: (message: string) => void
@@ -57,7 +60,9 @@ export function createMacStrategy(deps: MacClientDeps): MacStrategy {
   updater.allowDowngrade = false
   updater.on('error', error => deps.log(`macOS updater: ${error.message}`))
 
-  if (deps.feed) {
+  if (deps.distribution) {
+    configureDistributionUpdater(updater, deps.distribution)
+  } else if (deps.feed) {
     const base = channelPublicBase(deps.feedBaseUrl)
     const url = new URL(channelPublicBase(deps.feed.url))
 
@@ -78,6 +83,7 @@ export function createMacStrategy(deps: MacClientDeps): MacStrategy {
   return new MacStrategy({
     ...deps,
     updater,
+    ...(deps.distribution ? { validateUpdate: (info: { version: string; files: { url: string }[] }) => validateDistributionUpdate(info, deps.distribution!.channel) } : {}),
     // .../Hermes.app/Contents/MacOS/Hermes -> .../Hermes.app
     bundlePath: path.resolve(process.execPath, '..', '..', '..'),
     prepareInstall: () => prepareMacInstall(nativeUpdater)

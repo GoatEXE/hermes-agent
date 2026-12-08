@@ -12,6 +12,7 @@ export interface MacStrategyDeps {
   channel: string
   expectedVersion?: string
   verifyDownload?: (files: string[]) => Promise<void>
+  validateUpdate?: (info: { version: string; files: { url: string }[] }) => void
   appVersion: string
   /** Squirrel verifies the signed app before any backend is stopped. */
   prepareInstall: () => Promise<void>
@@ -75,6 +76,8 @@ export class MacStrategy implements UpdaterStrategy {
     if (!result) {
       throw new Error('The macOS updater is not active for this app.')
     }
+
+    this.deps.validateUpdate?.(result.updateInfo)
 
     if (this.deps.expectedVersion && result.updateInfo.version !== this.deps.expectedVersion) {
       throw new Error('Native macOS feed does not match the pinned channel version')

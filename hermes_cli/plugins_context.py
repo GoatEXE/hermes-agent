@@ -444,7 +444,7 @@ class PluginContext(PluginCapabilityCtxMixin, PluginIdleTaskCtxMixin):
     ) -> dict[str, Any]:
         """Run a project-scoped command with env-name → opaque-item-id bindings via the host broker.
         Requires explicit ``settings.allow_host_execution: true`` (default off); ``require_sandbox``
-        refuses execution until a sandbox is supported. POSIX local host only, not hard isolation.
+        refuses execution until a sandbox is supported. Local Bash or Windows Git Bash, not hard isolation.
         Returns status and filtered stdout/stderr, never raw credentials; redaction is best effort.
         """
         if not self._project_command_owner_matches():

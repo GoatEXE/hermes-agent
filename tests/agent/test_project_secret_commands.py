@@ -9,6 +9,10 @@ from types import SimpleNamespace
 
 import pytest
 
+from agent.vault_backends.project_commands.execution import orchestrator
+from agent.vault_backends.project_commands.execution.posix import PosixRunner
+from agent.vault_backends.project_commands.execution.windows import WindowsRunner
+
 from agent.runtime_scope import bind_profile_scope
 from agent.vault_backends import project_access, unlock
 from gateway import session_context, session_policy
@@ -17,6 +21,8 @@ from gateway.session import SessionSource
 from gateway.session_authority import LiveSession, SessionAuthority
 from gateway.session_local import LocalSessionAdapter
 from hermes_cli import projects_db
+from hermes_platform.host.facts import os_family
+from hermes_platform.resolver import locate_command
 
 
 @pytest.fixture
@@ -46,6 +52,14 @@ elif args[0] == 'list': print('[]')
 else: print('complete')
 ''')
     binary.chmod(0o700)
+    if os_family() == 'win32':
+        script = binary.with_suffix('.py')
+        binary.rename(script)
+        binary = binary.with_suffix('.cmd')
+        binary.write_text(f'@"{sys.executable}" "%~dp0fixture-bw.py" %*\r\n')
+        resolved = locate_command(str(binary)).command
+        assert resolved, 'fixture CLI wrapper must resolve as an actual Windows executable'
+        binary = Path(resolved[0])
     config = {'vault':{'bitwarden':{'binary_path':str(binary)}},
               'plugins':{'entries':{'trusted':{'settings':{'allow_host_execution':True}}}}}
     home.joinpath('config.yaml').write_text(json.dumps(config))
@@ -88,7 +102,8 @@ else: print('complete')
         try:
             with session_policy.policy_scope(policy, home=home):
                 yield SimpleNamespace(home=home, workspace=workspace, project=project, config=config,
-                                      authority=authority, adapter=adapter, policy=policy, binary=binary)
+                                      authority=authority, adapter=adapter, policy=policy, binary=binary,
+                                      runner_type=WindowsRunner if os_family() == 'win32' else PosixRunner)
         finally:
             session_context.clear_session_vars(tokens)
             terminal_tool.set_approval_callback(None)
@@ -188,13 +203,10 @@ def test_canonical_gateway_notifier_without_cli_callback_can_authorize(broker):
 def test_post_execution_capture_failure_never_reports_success(broker, monkeypatch):
     from agent.vault_backends.project_commands import execution, service
 
-    finish = execution._finish
-
-    def failed_finish(process):
-        finish(process)
+    def failed_filter(*args):
         raise RuntimeError('fixture-password-canary')
 
-    monkeypatch.setattr(execution, '_finish', failed_finish)
+    monkeypatch.setattr(orchestrator.Redactor, 'scrub', failed_filter)
     result = service.run_secret_command('trusted', 'printf "$APP_TOKEN"', {'APP_TOKEN': 'bw:item-b'})
     assert result['output_withheld'] and result['stdout'] == '' and result['stderr'] == ''
     assert result['success'] is False
@@ -207,7 +219,7 @@ def test_mutators_wait_for_running_command_cleanup(broker, monkeypatch, mutation
     from tools.context import propagate_context_to_thread
 
     started, cleaned = threading.Event(), threading.Event()
-    collect = execution._collect
+    collect = broker.runner_type.collect
 
     def watching(*args, **kwargs):
         started.set()
@@ -216,7 +228,7 @@ def test_mutators_wait_for_running_command_cleanup(broker, monkeypatch, mutation
         finally:
             cleaned.set()
 
-    monkeypatch.setattr(execution, '_collect', watching)
+    monkeypatch.setattr(broker.runner_type, 'collect', watching)
     answers = []
     worker = threading.Thread(target=propagate_context_to_thread(lambda: answers.append(
         service.run_secret_command('trusted', 'sleep 30', {'APP_TOKEN':'bw:item-b'}, timeout=3))))
@@ -251,14 +263,14 @@ def test_live_account_change_cancels_without_waiting_for_command_timeout(broker,
     from tools.context import propagate_context_to_thread
 
     started, cleaned = threading.Event(), threading.Event()
-    collect = execution._collect
+    collect = broker.runner_type.collect
     def watching(*args, **kwargs):
         started.set()
         try:
             return collect(*args, **kwargs)
         finally:
             cleaned.set()
-    monkeypatch.setattr(execution, '_collect', watching)
+    monkeypatch.setattr(broker.runner_type, 'collect', watching)
     answers = []
     worker = threading.Thread(target=propagate_context_to_thread(lambda: answers.append(
         service.run_secret_command('trusted', 'sleep 30', {'APP_TOKEN':'bw:item-b'}, timeout=8))))
@@ -424,7 +436,7 @@ def test_external_authority_changes_are_polled_without_leaking_results(broker, m
     from agent.vault_backends.project_commands import execution, service
     from tools import context
 
-    collect = execution._collect
+    collect = broker.runner_type.collect
     def changed(process, timeout, cancelled, result):
         actions = {
             'database': lambda: _delete_grant(),
@@ -438,7 +450,7 @@ def test_external_authority_changes_are_polled_without_leaking_results(broker, m
                 conn.commit()
         actions[change]()
         return collect(process, timeout, cancelled, result)
-    monkeypatch.setattr(execution, '_collect', changed)
+    monkeypatch.setattr(broker.runner_type, 'collect', changed)
     try:
         answer = service.run_secret_command('trusted', 'sleep 30', {'APP_TOKEN':'bw:item-b'}, timeout=3)
     finally:
@@ -488,6 +500,7 @@ def test_revocation_fences_admission_and_waits_for_cleanup(tmp_path):
             admitted.set()
         assert lease.cancel.wait(5)
         assert finish.wait(5)
+        lease.cleanup_confirmed = True
         lease.done.set()
 
     def revoke():
@@ -518,4 +531,163 @@ def test_profile_revocation_does_not_cancel_other_home(tmp_path):
     with first.revoking():
         pass
     assert not lease.cancel.is_set()
+    lease.cleanup_confirmed = True
     lease.done.set()
+
+
+def test_unconfirmed_cleanup_refuses_mutation_and_future_admission_without_hanging():
+    from agent.vault_backends.project_commands import leases
+
+    registry = leases.Registry()
+    lease = leases.Lease("session")
+    registry.add(lease)
+    lease.cleanup_confirmed = False
+    lease.done.set()
+    for _ in range(2):
+        with pytest.raises(RuntimeError, match="^Secret command cleanup unconfirmed\\.$"):
+            with registry.revoking():
+                pytest.fail("Unsafe cleanup must not acknowledge a mutation")
+        with pytest.raises(RuntimeError, match="^Secret command cleanup unconfirmed\\.$"):
+            registry.add(leases.Lease("new-session"))
+
+
+def test_unconfirmed_executor_result_can_never_report_success(broker, monkeypatch):
+    from agent.vault_backends.project_commands import execution, leases, service
+
+    execute = execution.execute
+
+    def lost_confirmation(*args, **kwargs):
+        result = execute(*args, **kwargs)
+        result['_cleanup_confirmed'] = False
+        return result
+
+    monkeypatch.setattr(execution, 'execute', lost_confirmation)
+    registry = leases.for_home(broker.home)
+    try:
+        result = service.run_secret_command('trusted', 'printf safe', {'APP_TOKEN': 'bw:item-b'})
+        assert result['success'] is False
+        assert result['output_withheld'] and result['stdout'] == result['stderr'] == ''
+    finally:
+        for lease in registry._leases:
+            lease.cleanup_confirmed = True
+
+
+def test_cleanup_status_is_internal_and_failure_fences_revocation(broker, monkeypatch):
+    from agent.vault_backends.project_commands import execution, leases, service
+
+    finish = broker.runner_type.finish
+
+    def unconfirmed(process):
+        finish(process)
+        raise RuntimeError("fixture-password-canary")
+
+    monkeypatch.setattr(broker.runner_type, "finish", unconfirmed)
+    registry = leases.for_home(broker.home)
+    try:
+        result = service.run_secret_command("trusted", "true", {"APP_TOKEN": "bw:item-b"})
+        assert result["success"] is False
+        assert not any(key.startswith("_") for key in result)
+        assert "fixture-password-canary" not in json.dumps(result)
+        with pytest.raises(RuntimeError, match="^Secret command cleanup unconfirmed\\.$"):
+            project_access.set_access(broker.project, "bw:item-b", False)
+    finally:
+        # The injected failure followed real cleanup; permit fixture teardown.
+        for lease in registry._leases:
+            lease.cleanup_confirmed = True
+
+
+@pytest.mark.platforms('windows')
+@pytest.mark.parametrize('mutation', ['revoke', 'lock', 'reunlock', 'release'])
+def test_windows_broker_revocation_acknowledges_only_after_native_tree_exit(broker, monkeypatch, mutation):
+    from agent.vault_backends.project_commands import service
+    from agent.vault_backends.project_commands.execution.windows import WindowsRunner
+    from tests.agent.project_commands.test_windows_execution import tree_command, assert_dead
+    from tests.waiting import wait_until
+    from tools.context import propagate_context_to_thread
+
+    cleanup_started, allow_cleanup = threading.Event(), threading.Event()
+    finish = WindowsRunner.finish
+
+    def paused_finish(runner):
+        cleanup_started.set()
+        assert allow_cleanup.wait(10)
+        finish(runner)
+
+    monkeypatch.setattr(WindowsRunner, 'finish', paused_finish)
+    answers, changes = [], []
+    command = tree_command(broker.workspace)
+    worker = threading.Thread(target=propagate_context_to_thread(lambda: answers.append(
+        service.run_secret_command('trusted', command, {'APP_TOKEN': 'bw:item-b'}, timeout=30))))
+    actions = {
+        'revoke': lambda: project_access.set_access(broker.project, 'bw:item-b', False),
+        'lock': lambda: unlock.lock('bitwarden'),
+        'reunlock': lambda: unlock.store_session_token('bitwarden', 'fixture-session', unlock.begin_unlock('bitwarden')),
+        'release': lambda: unlock.release_session('fixture-session'),
+    }
+
+    def mutate():
+        actions[mutation]()
+        assert_dead(broker.workspace)
+        changes.append('acknowledged')
+
+    revoker = threading.Thread(target=propagate_context_to_thread(mutate))
+    worker.start()
+    try:
+        assert wait_until(lambda: (broker.workspace / 'ready').exists(), timeout=15)
+        revoker.start()
+        assert cleanup_started.wait(10)
+        assert not changes
+        allow_cleanup.set()
+        worker.join(15)
+        revoker.join(15)
+        assert not worker.is_alive() and not revoker.is_alive()
+        assert changes == ['acknowledged']
+        assert answers[0]['cancelled'] and not answers[0]['success']
+        assert not any(key.startswith('_') for key in answers[0])
+        assert 'fixture-password-canary' not in json.dumps(answers)
+    finally:
+        allow_cleanup.set()
+        worker.join(35)
+        if revoker.ident is not None:
+            revoker.join(15)
+
+
+@pytest.mark.platforms('windows')
+@pytest.mark.parametrize('name', ['SYSTEMROOT', 'COMSPEC', 'USERPROFILE', 'APPDATA', 'MSYS2_ENV_CONV_EXCL'])
+def test_windows_reserved_bindings_never_fetch_from_fixture_vault(broker, name):
+    from agent.vault_backends.project_commands import service
+
+    result = service.run_secret_command('trusted', 'echo never', {name: 'bw:item-b'})
+    assert not result['success']
+    assert not broker.binary.with_suffix('.calls').exists()
+
+
+@pytest.mark.platforms('windows')
+def test_windows_failed_job_drain_refuses_revocation_ack(broker, monkeypatch, caplog):
+    from agent.vault_backends.project_commands import leases, service
+    from agent.vault_backends.project_commands.execution.windows import WindowsRunner
+
+    stop = WindowsRunner._stop
+
+    def unconfirmed(runner):
+        stop(runner)
+        raise OSError('fixture-password-canary')
+
+    monkeypatch.setattr(WindowsRunner, '_stop', unconfirmed)
+    registry = leases.for_home(broker.home)
+    try:
+        result = service.run_secret_command('trusted', 'printf "%s" "$APP_TOKEN"', {'APP_TOKEN': 'bw:item-b'})
+        assert not result['success'] and result['output_withheld']
+        assert not any(key.startswith('_') for key in result)
+        assert 'fixture-password-canary' not in repr(result) + caplog.text
+        with pytest.raises(RuntimeError, match='^Secret command cleanup unconfirmed\\.$'):
+            project_access.set_access(broker.project, 'bw:item-b', False)
+    finally:
+        # The real job barrier ran before the injected error, so fixture cleanup is safe.
+        for lease in registry._leases:
+            lease.cleanup_confirmed = True
+
+
+@pytest.mark.platforms('windows')
+def test_windows_real_fixture_cli_authority_and_output_redaction(broker):
+    test_real_fixture_secret_command_is_output_blind_and_lists_metadata(broker)

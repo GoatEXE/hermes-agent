@@ -15,6 +15,8 @@ from urllib.parse import quote
 import psutil
 import pytest
 
+from agent.vault_backends.project_commands.execution import orchestrator, posix
+
 from hermes_constants import get_hermes_home
 
 
@@ -29,6 +31,26 @@ def test_redactor_scrubs_overlaps_and_common_encodings():
     assert redact.scrub("unrelated output") == "unrelated output"
 
 
+@pytest.mark.parametrize("key", ["SYSTEMROOT", "WINDIR", "COMSPEC", "PATHEXT", "USERPROFILE",
+                                      "APPDATA", "LOCALAPPDATA", "HOMEDRIVE", "HOMEPATH",
+                                      "MSYS_NO_PATHCONV", "MSYS2_ARG_CONV_EXCL", "SHELL", "PWD"])
+def test_runtime_control_bindings_are_rejected_before_admission(tmp_path, key):
+    from agent.vault_backends.project_commands import execution, service
+
+    with pytest.raises(ValueError):
+        service._bindings({key: "bw:fixture"})
+
+    @contextmanager
+    def admission():
+        pytest.fail("Runtime controls must be refused before admission")
+        yield
+
+    for spelling in (key, key.lower()):
+        result = execution.execute("echo must-not-run", tmp_path, {spelling: "fixture-value"}, 5,
+                                   admission=admission, cancelled=lambda: False)
+        assert result["output_withheld"] and result["exit_code"] is None
+
+
 @pytest.mark.platforms("posix")
 def test_execution_is_private_scrubbed_and_inside_admission(tmp_path, monkeypatch, caplog):
     execution = importlib.import_module("agent.vault_backends.project_commands.execution")
@@ -37,7 +59,7 @@ def test_execution_is_private_scrubbed_and_inside_admission(tmp_path, monkeypatc
     monkeypatch.setenv("BASH_ENV", str(tmp_path / "startup"))
     (tmp_path / "startup").write_text("echo startup-ran")
     active = False
-    original = execution.subprocess.Popen
+    original = posix.subprocess.Popen
     seen = {}
 
     def spawn(*args, **kwargs):
@@ -57,7 +79,7 @@ def test_execution_is_private_scrubbed_and_inside_admission(tmp_path, monkeypatc
         finally:
             active = False
 
-    monkeypatch.setattr(execution.subprocess, "Popen", spawn)
+    monkeypatch.setattr(posix.subprocess, "Popen", spawn)
     result = execution.execute(
         'printf "%s\\n" "$TOKEN"; printf "%s" "$TOKEN" >&2; '
         'printf "%s|%s|%s\\n" "${PARENT_CREDENTIAL-unset}" "${BASH_ENV-unset}" "$PWD"; '
@@ -198,7 +220,7 @@ def test_exceptions_never_return_or_log_raw_secret_and_always_cleanup(tmp_path, 
     execution = importlib.import_module("agent.vault_backends.project_commands.execution")
     fake = "fake-exception-password"
     processes = []
-    popen = execution.subprocess.Popen
+    popen = posix.subprocess.Popen
 
     def fail(*args, **kwargs):
         raise RuntimeError(fake)
@@ -219,8 +241,8 @@ def test_exceptions_never_return_or_log_raw_secret_and_always_cleanup(tmp_path, 
             fail()
 
     if where == "scrub":
-        monkeypatch.setattr(execution.Redactor, "scrub", fail)
-    monkeypatch.setattr(execution.subprocess, "Popen", spawn)
+        monkeypatch.setattr(orchestrator.Redactor, "scrub", fail)
+    monkeypatch.setattr(posix.subprocess, "Popen", spawn)
     polls = 0
 
     def cancelled():
@@ -242,6 +264,31 @@ def test_exceptions_never_return_or_log_raw_secret_and_always_cleanup(tmp_path, 
 
 
 @pytest.mark.platforms("posix")
+def test_private_directory_cleanup_failure_is_not_a_cleanup_ack(tmp_path, monkeypatch):
+    from agent.vault_backends.project_commands.execution import execute
+
+    temporary = orchestrator.tempfile.TemporaryDirectory
+
+    def failing_directory(*args, **kwargs):
+        directory = temporary(*args, **kwargs)
+        cleanup = directory.cleanup
+
+        def fail():
+            cleanup()
+            raise OSError("fixture-cleanup-password")
+
+        directory.cleanup = fail
+        return directory
+
+    monkeypatch.setattr(orchestrator.tempfile, "TemporaryDirectory", failing_directory)
+    result = execute("true", tmp_path, {"TOKEN": "fixture-cleanup-password"}, 5,
+                     admission=nullcontext, cancelled=lambda: False)
+    assert result["_cleanup_confirmed"] is False
+    assert result["output_withheld"] and result["stdout"] == result["stderr"] == ""
+    assert "fixture-cleanup-password" not in repr(result)
+
+
+@pytest.mark.platforms("posix")
 def test_cancelled_admission_never_spawns(tmp_path):
     execution = importlib.import_module("agent.vault_backends.project_commands.execution")
     marker = tmp_path / "should-not-run"
@@ -253,23 +300,42 @@ def test_cancelled_admission_never_spawns(tmp_path):
 
 
 @pytest.mark.platforms("windows")
-def test_windows_is_refused_without_admission(tmp_path):
-    execution = importlib.import_module("agent.vault_backends.project_commands.execution")
+def test_windows_runs_bash_with_secret_environment_inside_admission(tmp_path, monkeypatch, caplog):
+    from agent.vault_backends.project_commands import execution
+    from hermes_cli.local_runtime import processes
 
+    active = False
+    spawn = processes.spawn_server
+
+    @contextmanager
     def admission():
-        pytest.fail("Unsupported hosts must never enter spawn admission")
+        nonlocal active
+        active = True
+        try:
+            yield
+        finally:
+            active = False
 
-    result = execution.execute("echo no", tmp_path, {"TOKEN": "fake-password"}, 5,
+    def checked_spawn(command, **kwargs):
+        assert active
+        assert "fake-password" not in repr(command)
+        return spawn(command, **kwargs)
+
+    monkeypatch.setattr(processes, "spawn_server", checked_spawn)
+    result = execution.execute('printf "%s" "$TOKEN"; printf "%s" "$TOKEN" >&2',
+                               tmp_path, {"TOKEN": "fake-password"}, 10,
                                admission=admission, cancelled=lambda: False)
-    assert result["exit_code"] is None
-    assert result["output_withheld"]
+    assert result["exit_code"] == 0 and not result["output_withheld"]
+    assert result["stdout"] == result["stderr"] == "[REDACTED]"
+    assert result["_cleanup_confirmed"] is True
+    assert "fake-password" not in repr(result) + caplog.text
 
 
 @pytest.mark.platforms("posix")
 def test_parent_termination_error_still_sweeps_group_and_closes_pipes(tmp_path, monkeypatch):
     execution = importlib.import_module("agent.vault_backends.project_commands.execution")
     processes = []
-    popen = execution.subprocess.Popen
+    popen = posix.subprocess.Popen
 
     def spawn(*args, **kwargs):
         process = popen(*args, **kwargs)
@@ -281,7 +347,7 @@ def test_parent_termination_error_still_sweeps_group_and_closes_pipes(tmp_path, 
         process.terminate = fail
         return process
 
-    monkeypatch.setattr(execution.subprocess, "Popen", spawn)
+    monkeypatch.setattr(posix.subprocess, "Popen", spawn)
     try:
         result = execution.execute("sleep 30 & wait", tmp_path, {"TOKEN": "fake-termination-secret"},
                                    0.1, admission=nullcontext, cancelled=lambda: False)
@@ -292,7 +358,7 @@ def test_parent_termination_error_still_sweeps_group_and_closes_pipes(tmp_path, 
     finally:
         for process in processes:
             process.kill()
-            execution._kill_process_group_posix(process)
+            posix._kill_process_group_posix(process)
             process.wait(timeout=3)
             process.stdout.close()
             process.stderr.close()

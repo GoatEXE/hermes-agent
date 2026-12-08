@@ -59,7 +59,10 @@ def identity_environment(request: BuildRequest, variant: str, inherited: Mapping
     env.pop("BUILD_NUMBER", None)
     env.pop("GITHUB_HEAD_REF", None)
     env.pop("_HERMES_CHANNEL_REQUEST_JSON", None)
-    if request.channel_request is not None:
+    if request.distribution is not None:
+        for key in ("HERMES_BUILD_COMMIT", "HERMES_PAYLOAD_TAG", "GITHUB_REF_NAME"):
+            env.pop(key, None)
+    elif request.channel_request is not None:
         env["_HERMES_CHANNEL_REQUEST_JSON"] = json.dumps(request.channel_request, sort_keys=True)
         env["GITHUB_REPOSITORY"] = request.channel_request["repository"]
         for key in ("HERMES_BUILD_COMMIT", "HERMES_PAYLOAD_TAG", "GITHUB_REF_NAME"):
@@ -82,7 +85,17 @@ def identity_environment(request: BuildRequest, variant: str, inherited: Mapping
     return env
 
 
+def validate_preparation_roots(source: Path, work: Path, cache: Path) -> None:
+    if work == cache or work.is_relative_to(cache) or cache.is_relative_to(work):
+        raise ValueError("preparation work and cache must be separate directories")
+    for destination in (work, cache):
+        if source == destination or source.is_relative_to(destination):
+            raise ValueError("preparation output must not contain the source checkout")
+
+
 def validate_builder_identity(request: BuildRequest, args: list[str]) -> None:
+    if request.distribution is not None and args:
+        raise ValueError("distribution targets, versions and outputs come only from the admitted request")
     if request.channel_request is not None and any(
         re.match(r"(?:-c|--config)\.extraMetadata\.(?:version|shortVersion|shortVersionWindows)=", arg)
         for arg in args

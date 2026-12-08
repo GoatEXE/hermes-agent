@@ -8,6 +8,7 @@ from ctypes import wintypes
 import subprocess
 import sys
 import threading
+import time
 
 import psutil
 
@@ -44,9 +45,25 @@ class _ExtendedLimits(ctypes.Structure):
     ]
 
 
+class _Accounting(ctypes.Structure):
+    _fields_ = [(name, ctypes.c_longlong) for name in (
+        "TotalUserTime", "TotalKernelTime", "ThisPeriodTotalUserTime", "ThisPeriodTotalKernelTime",
+    )] + [(name, wintypes.DWORD) for name in (
+        "TotalPageFaultCount", "TotalProcesses", "ActiveProcesses", "TotalTerminatedProcesses",
+    )]
+
+
+class ProcessCleanupUnconfirmed(OSError):
+    """A failed spawn could not establish that its child tree has stopped."""
+
+    def __init__(self):
+        super().__init__("Child process cleanup unconfirmed.")
+
+
 class _WindowsJob:
     def __init__(self):
         self._lock = threading.Lock()
+        self._drained = False
         self._api = ctypes.WinDLL("kernel32", use_last_error=True)
         for name, args, result in (
             ("CreateJobObjectW", [ctypes.c_void_p, wintypes.LPCWSTR], wintypes.HANDLE),
@@ -54,6 +71,9 @@ class _WindowsJob:
                                          ctypes.c_void_p, wintypes.DWORD], wintypes.BOOL),
             ("AssignProcessToJobObject", [wintypes.HANDLE, wintypes.HANDLE], wintypes.BOOL),
             ("CloseHandle", [wintypes.HANDLE], wintypes.BOOL),
+            ("TerminateJobObject", [wintypes.HANDLE, wintypes.UINT], wintypes.BOOL),
+            ("QueryInformationJobObject", [wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p,
+                                             wintypes.DWORD, ctypes.c_void_p], wintypes.BOOL),
         ):
             fn = getattr(self._api, name)
             fn.argtypes = args
@@ -85,6 +105,35 @@ class _WindowsJob:
                 if not self._api.CloseHandle(self._handle):
                     raise ctypes.WinError(ctypes.get_last_error())
                 self._handle = None
+
+    def terminate_and_wait(self, timeout: float = 10) -> None:
+        """Terminate the whole job and confirm zero active members before returning.
+
+        Closing a job requests termination but is not a completion acknowledgment.
+        Keep its handle until accounting proves the tree drained; no PID enumeration
+        or a wait on only the original parent can replace this barrier.
+        """
+        with self._lock:
+            if self._drained:
+                return
+            if self._handle is None:
+                raise ProcessCleanupUnconfirmed()
+            if not self._api.TerminateJobObject(self._handle, 1):
+                raise ProcessCleanupUnconfirmed()
+            deadline = time.monotonic() + timeout
+            pause = threading.Event()
+            while True:
+                accounting = _Accounting()
+                if not self._api.QueryInformationJobObject(
+                        self._handle, 1, ctypes.byref(accounting), ctypes.sizeof(accounting), None):
+                    raise ProcessCleanupUnconfirmed()
+                if accounting.ActiveProcesses == 0:
+                    self._drained = True
+                    return
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise ProcessCleanupUnconfirmed()
+                pause.wait(min(0.025, remaining))
 
 
 _CREDENTIAL_ENV_MARKERS = ("_API_KEY", "_TOKEN", "_SECRET", "PASSWORD", "_CREDENTIALS")
@@ -134,18 +183,26 @@ def spawn_server(cmd, *, owned: bool = False, **kwargs) -> tuple[subprocess.Pope
         psutil.Process(proc.pid).resume()
         return proc, job
     except BaseException:
+        confirmed = True
         try:
             if proc is not None:
                 # Assignment may have failed: closing an empty job is not enough.
                 proc.kill()
                 proc.wait(timeout=10)
+                job.terminate_and_wait(timeout=10)
+        except BaseException:  # health: allow BLE001 -- preserve a fixed cleanup-failure classification even for interruption during failed spawn cleanup
+            confirmed = False
         finally:
             try:
                 job.close()
+            except BaseException:  # health: allow BLE001 -- setup cleanup must return an explicit unsafe classification if handle release fails
+                confirmed = False
             finally:
                 if proc is not None:
                     for stream in (proc.stdin, proc.stdout, proc.stderr):
                         if stream is not None:
                             stream.close()
                     proc._handle.Close()
+        if not confirmed:
+            raise ProcessCleanupUnconfirmed() from None
         raise

@@ -40,11 +40,11 @@ export function applyBundleEnvironment(env, values) {
 }
 
 /** @param {string} raw @returns {string} */
-export function environmentDefaultsBanner(raw) {
+export function environmentDefaultsBanner(raw, force = false) {
   const values = validateBundleEnvironment(JSON.parse(raw))
   // Keep clears present-but-empty so path resolution cannot restore registry
   // defaults. The emitted loop is the side-effecting twin of
   // applyBundleEnvironment above; it cannot call it (the banner runs before
   // the bundle's imports), so the two must stay in lockstep — see the test.
-  return `\nfor (const [key, value] of ${JSON.stringify(Object.entries(values))}) { if (value === null) process.env[key] = ''; else process.env[key] ??= value; }\n`
+  return `\nfor (const [key, value] of ${JSON.stringify(Object.entries(values))}) { if (value === null) process.env[key] = ''; else process.env[key] ${force ? '=' : '??='} value; }\n`
 }

@@ -99,13 +99,23 @@ class BuildRequest:
     bundle_env: dict[str, str | None]
     channel_request: dict | None = None
     release_epoch: int | None = None
+    distribution: dict | None = None
 
     @classmethod
     def create(cls, source: Path, *, tag: str | None, commit: str | None, variant: str,
                work: Path, cache: Path, bundle_env: dict[str, str | None],
-               channel_request: dict | None = None, release_commit: str | None = None) -> BuildRequest:
+               channel_request: dict | None = None, release_commit: str | None = None,
+               distribution_config: Path | None = None) -> BuildRequest:
+        if distribution_config is not None:
+            from scripts.bundles.distribution.config import create_request
+
+            if channel_request is not None or release_commit is not None:
+                raise ValueError("distribution conflicts with channel/release request")
+            return create_request(cls, source, tag=tag, commit=commit, variant=variant, work=work,
+                                  cache=cache, bundle_env=bundle_env, distribution_config=distribution_config)
         from pm.store import current_target
         from scripts.bundles.desktop import release_version
+        from scripts.bundles.desktop_inputs import validate_preparation_roots
         from scripts.releases.bundle_env import validate
         from scripts.releases.commit_build import require_commit, version_at
         from scripts.termux.deb_version import channel_for_tag
@@ -136,11 +146,7 @@ class BuildRequest:
             raise ValueError("Bundle environment defaults require a commit build")
         source, work, cache = source.resolve(), work.resolve(), cache.resolve()
         require_output_roots(source)
-        if work == cache or work.is_relative_to(cache) or cache.is_relative_to(work):
-            raise ValueError("preparation work and cache must be separate directories")
-        for destination in (work, cache):
-            if source == destination or source.is_relative_to(destination):
-                raise ValueError("preparation output must not contain the source checkout")
+        validate_preparation_roots(source, work, cache)
         if commit:
             commit = require_commit(commit)
             require_source(source, commit)
@@ -193,6 +199,10 @@ class BuildRequest:
         return request
 
     def validate_channel(self) -> None:
+        if self.distribution is not None:
+            from scripts.bundles.distribution.config import validate_request
+
+            validate_request(self)
         if self.channel_request is None:
             return
         channel = validate_channel_request(self.channel_request)
@@ -257,7 +267,7 @@ class PreparedDesktop:
     def validate(self) -> None:
         from pm.store import current_target
         self.request.validate_channel()
-        if (self.request_digest is not None or self.request.channel_request is not None) and self.request_digest != self.request.identity_digest():
+        if (self.request_digest is not None or self.request.channel_request is not None or self.request.distribution is not None) and self.request_digest != self.request.identity_digest():
             raise ValueError("preparation request identity changed; prepare again")
         require_source(self.request.source, self.request.commit)
         if self.request.target != current_target():
@@ -336,6 +346,7 @@ def _prepare(request: BuildRequest) -> Path:
 
 def prepare_in_worker(request: BuildRequest) -> Path:
     from scripts.bundles.desktop import run
+    from scripts.bundles.distribution.packaging import preparation_arguments as distribution_preparation_arguments
     from scripts.bundles.desktop_toolchain import prepare_tools
     from scripts.build.icon_environment import prepare_icon_environment
     from scripts.bundles.native import prepare_native
@@ -365,7 +376,8 @@ def prepare_in_worker(request: BuildRequest) -> Path:
         dmg = prepare_dmgbuild(request.cache / "tools", request.cache / "python/build")
         dmg_args = ["--dmgbuild", str(dmg)]
     run([str(node), "apps/desktop/scripts/prepare-packaging-tools.mjs", "--source", str(request.source),
-         "--out", str(packager), "--cache", str(request.cache / "packager"), "--target", request.target, *dmg_args],
+         "--out", str(packager), "--cache", str(request.cache / "packager"), "--target", request.target, *dmg_args,
+         *distribution_preparation_arguments(request)],
         cwd=request.source, env=env)
     run([str(node), "apps/desktop/scripts/probe-prepared-native.mjs", "--source", str(request.source),
          "--native-deps", str(native), "--packaging", str(packager / "prepared.json"),

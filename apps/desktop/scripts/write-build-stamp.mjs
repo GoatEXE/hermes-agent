@@ -9,9 +9,12 @@
 import { copyFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "fs"
 import { resolve, join, relative, posix } from "path"
 import productIdentity from "../product-identity.cjs"
+import distributionPolicy from "../distribution.cjs"
 import { COMMIT_TAG_RE, channelBuildRequest, releaseVersion } from "../../../scripts/msix-shared.mjs"
 import { validateBundleEnvironment } from "./bundle-env.mjs"
 import { execFileSync } from "child_process"
+import { parseArgs } from 'node:util'
+import { readDistributionInput } from './distribution-packaging.mjs'
 
 import { isMain } from "./utils.mjs"
 
@@ -155,6 +158,11 @@ export function writeDesktopStamp(outDir, built) {
 }
 
 function main() {
+  const { values } = parseArgs({ options: { 'distribution-config': { type: 'string' },
+    'distribution-format': { type: 'string' }, 'distribution-sha256': { type: 'string' } } })
+  const admitted = values['distribution-config'] ? readDistributionInput(values['distribution-config'], values['distribution-sha256']) : null
+  const distribution = admitted ? { config: admitted.config, configSha256: admitted.sha256,
+    format: values['distribution-format'] } : null
   const stamp = resolveStamp()
   if (!stamp || !stamp.commit) {
     // Should not happen — fromFallback() always provides a commit.
@@ -191,9 +199,9 @@ function main() {
 
   const bundled = ['bundled', 'store'].includes(process.env.HERMES_DESKTOP_VARIANT)
   const payload = bundled
-    ? stageDesktopLaunchers(join(OUT_DIR, 'agent-payload'))
+    ? stageDesktopLaunchers(join(OUT_DIR, 'agent-payload'), distribution ? distributionPolicy.distributionIdentity(distribution.config) : productIdentity)
     : null
-  const built = buildStampPayload(stamp, process.env, process.platform, payload)
+  const built = buildStampPayload(stamp, process.env, process.platform, payload, distribution)
   writeDesktopStamp(OUT_DIR, built)
   console.log(
     "[write-build-stamp] wrote " +
@@ -209,7 +217,7 @@ function main() {
 /** One artifact schema for source, bundled and Light builds.
  * The PM bundle builder supplies launch paths only for bundled artifacts.
  */
-export function buildStampPayload(stamp, env = process.env, platform = process.platform, payload = null) {
+export function buildStampPayload(stamp, env = process.env, platform = process.platform, payload = null, distributionBuild = null) {
   const variant = (env.HERMES_DESKTOP_VARIANT || "").trim()
   const channelBuild = channelBuildRequest(env)
   if (channelBuild && (stamp.commit !== channelBuild.commit || stamp.dirty)) throw new Error('Channel build identity does not match stamp')
@@ -268,7 +276,7 @@ export function buildStampPayload(stamp, env = process.env, platform = process.p
   if (bundled && !payload?.runtime?.commands?.hermes) {
     throw new Error('PM payload has no completed launch contract; stage the bundle before packaging')
   }
-  return {
+  const built = {
     ...base,
     payload: variant === "store" ? "bundled" : variant || "bootstrap",
     distribution: "desktop-app",
@@ -278,6 +286,7 @@ export function buildStampPayload(stamp, env = process.env, platform = process.p
     ...(bundleEnv ? { bundleEnv } : {}),
     ...(bundled ? { runtime: payload.runtime } : {})
   }
+  return distributionBuild ? distributionPolicy.distributionStamp(built, distributionBuild, platform) : built
 }
 
 if (isMain(import.meta.url)) {

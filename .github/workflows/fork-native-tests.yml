@@ -1,0 +1,51 @@
+name: Fork native secret-command tests
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [feat/bitwarden-vault-secrets]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: fork-native-tests-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  native-tests:
+    if: github.repository == 'GoatEXE/hermes-agent'
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-2025, macos-15]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Isolate native test state
+        run: |
+          printf 'HERMES_HOME=%s/fork-test-home\nHERMES_RUNTIME_DIR=%s/fork-test-runtime\n' \
+            "$RUNNER_TEMP" "$RUNNER_TEMP" >> "$GITHUB_ENV"
+      - uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a # v7.0.1
+      - uses: ./.github/actions/setup-pm
+        id: pm
+        with:
+          toolchain: python
+          test-environment: 'true'
+          extras: '["keychain"]'
+      - name: Exercise broker, execution trees and release integrity
+        env:
+          HERMES_PYTHON: ${{ steps.pm.outputs.python-path }}
+        run: |
+          set -euo pipefail
+          scripts/run_tests.sh \
+            tests/agent/test_project_command_execution.py \
+            tests/agent/test_project_secret_commands.py \
+            tests/agent/project_commands \
+            tests/hermes_cli/test_local_runtime_processes.py \
+            tests/hermes_cli/test_plugin_project_commands.py \
+            tests/scripts/fork_release \
+            --file-retries 0 -- -m 'not live' -q

@@ -18,6 +18,8 @@
  *  - 'light': no runtime at all; remote connections only.
  * Selected at build time by HERMES_DESKTOP_VARIANT (unset = bootstrap).
  */
+import type { ReleaseDistribution } from '../distribution.cjs'
+
 export type ArtifactKind = 'bootstrap' | 'bundled' | 'light'
 
 /** Relative paths declared by the PM bundle builder, below agent-payload. */
@@ -91,6 +93,7 @@ export interface InstallStamp {
   runtime?: PayloadRuntime
   /** Complete channel inputs, absent on legacy releases and one-off builds. */
   channelBuild?: Readonly<ChannelBuildRequest>
+  releaseDistribution?: Readonly<ReleaseDistribution>
   /** Cross-application receiver shipped in this artifact, absent on older builds. */
   receiverProtocol?: 1
   /** Outer macOS DMG signed and notarized by this build's packaging hooks. */

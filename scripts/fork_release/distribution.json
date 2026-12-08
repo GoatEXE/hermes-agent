@@ -1,0 +1,18 @@
+{
+  "schemaVersion": 1,
+  "type": "github-releases",
+  "repository": "GoatEXE/hermes-agent",
+  "channel": "nightly",
+  "requireSignatures": false,
+  "identity": {
+    "appId": "com.goatexe.hermes-bitwarden-nightly",
+    "displayName": "Hermes Bitwarden Preview",
+    "appNamePascal": "HermesBitwardenPreview",
+    "artifactNamePascal": "HermesBitwardenPreview",
+    "windowsExecutableName": "hermes-bitwarden-preview",
+    "cliName": "hermes-bitwarden-preview"
+  },
+  "isolation": {
+    "dataDirSuffix": "-bitwarden-preview"
+  }
+}

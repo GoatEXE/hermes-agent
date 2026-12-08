@@ -32,7 +32,9 @@ The broker owns project grants, source selection, unlock checks, normal command 
 
 An operator must explicitly set `plugins.entries.<plugin_id>.settings.allow_host_execution: true` (default **false**). Installation, enabling the plugin or selecting its toolset alone does not authorize execution. The broker rechecks current configuration per call. `settings.require_sandbox: true` refuses execution because a sandbox executor is not currently implemented. Do not have an agent toggle either setting to bypass a refusal.
 
-This capability runs on the **local POSIX host**, not in a sandbox. Credential injection plus best-effort output filtering is **not hard isolation**: commands can read credentials, transform them, write files and send network traffic. Approvals do not make arbitrary commands or dependencies safe. Never echo, encode, persist or exfiltrate secrets; never retry around withheld output to expose it.
+This capability runs **Bash on the local host**, not in a sandbox. macOS/Linux use `/bin/bash`; native Windows uses PM-resolved Git Bash and requires Python 3.13 or newer for the private-directory contract. Commands are not reinterpreted as PowerShell and Docker is not required. Native Windows execution uses per-command Job Objects and bounded in-memory pipe capture; revocation acknowledges only confirmed process-tree cleanup. Unconfirmed cleanup withholds output and blocks further admission instead of reporting success.
+
+Credential injection plus best-effort output filtering is **not hard isolation**: commands can read credentials, transform them, write files and send network traffic. Approvals do not make arbitrary commands or dependencies safe. Never echo, encode, persist or exfiltrate secrets; never retry around withheld output to expose it. A passing macOS test run with Windows skips is not native Windows verification; release admission requires the native CI lane.
 
 Both methods are listed in `HOST_UNSUPPORTED_CTX_METHODS`: under `plugins.isolation: host` they refuse with a live-local-broker reason. No remote forwarding or silent in-process fallback is allowed.
 

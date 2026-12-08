@@ -6,12 +6,14 @@ import { pathToFileURL } from 'node:url'
 import { parseArgs } from 'node:util'
 import { isMain, workspaceTool } from '../../../scripts/build/frontend-common.mjs'
 import { environmentDefaultsBanner } from './bundle-env.mjs'
+import distributionPolicy from '../distribution.cjs'
 
 const repoRoot = resolve(import.meta.dirname, '../../..')
 
 // Evaluate the one identity module in a fresh process. Its CJS cache and the
 // caller's environment must not carry a previous variant into this artifact.
 function productIdentity(source, stamp) {
+  if (stamp.releaseDistribution) return JSON.stringify(distributionPolicy.distributionIdentity(stamp.releaseDistribution.config))
   const variant = stamp.updateMechanism === 'microsoft-store' ? 'store'
     : stamp.payload === 'bootstrap' ? '' : stamp.payload
   if (!['', 'bundled', 'light', 'store'].includes(variant)) {
@@ -39,13 +41,14 @@ export async function bundleElectronMain({ source, out, stamp, dev = false }) {
   const { build } = await import(pathToFileURL(workspaceTool(source, 'apps/desktop', 'esbuild')).href)
   // Defaults must run before bundled modules resolve paths or onboarding flags.
   // Dev bundles leave the environment alone so source-tree resolution keeps working.
-  const envBanner = dev ? '' : environmentDefaultsBanner(process.env.HERMES_BUNDLE_ENV_JSON || '{}')
+  let envBanner = dev ? '' : environmentDefaultsBanner(process.env.HERMES_BUNDLE_ENV_JSON || '{}')
   const define = {}
   let bakedStamp = null
   if (!dev) {
     if (!stamp) throw new Error('A prepared install stamp is required')
     const raw = readFileSync(stamp, 'utf8')
     const metadata = JSON.parse(raw)
+    if (metadata.releaseDistribution) envBanner = environmentDefaultsBanner(JSON.stringify(metadata.bundleEnv), true)
     // The baked bytes, and the clock the caller must record: re-reading the stamp
     // after this point would report a restamp the output never saw.
     bakedStamp = metadata.builtAt ?? null

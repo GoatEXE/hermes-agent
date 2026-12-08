@@ -1,0 +1,322 @@
+name: Fork unsigned nightly preview
+
+on:
+  push:
+    branches: [feat/bitwarden-vault-secrets]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# Serialize pushes through publication; do not cancel a run while publishing.
+concurrency:
+  group: fork-nightly
+  cancel-in-progress: false
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  PYTHONUTF8: '1'
+
+jobs:
+  metadata:
+    if: github.repository == 'GoatEXE/hermes-agent' && github.ref == 'refs/heads/feat/bitwarden-vault-secrets'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    outputs:
+      tag: ${{ steps.version.outputs.tag }}
+      version: ${{ steps.version.outputs.version }}
+      prefix: ${{ steps.version.outputs.prefix }}
+      base-tag: ${{ steps.version.outputs.base-tag }}
+    steps:
+      - name: Isolate job state before running Python
+        run: |
+          printf 'HERMES_HOME=%s/fork-home\nHERMES_RUNTIME_DIR=%s/fork-runtime\n' \
+            "$RUNNER_TEMP" "$RUNNER_TEMP" >> "$GITHUB_ENV"
+      - uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: ./.github/actions/setup-pm
+        with:
+          toolchain: python
+          extras: '[]'
+      - name: Read source version and unsigned fork policy
+        id: version
+        run: |
+          set -euo pipefail
+          python -m scripts.fork_release.collect metadata \
+            --project pyproject.toml --config scripts/fork_release/distribution.json \
+            --run-number "$GITHUB_RUN_NUMBER" >> "$GITHUB_OUTPUT"
+
+  native:
+    if: github.repository == 'GoatEXE/hermes-agent' && github.ref == 'refs/heads/feat/bitwarden-vault-secrets'
+    needs: metadata
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - id: windows
+            os: windows-2025
+            platform: win32
+          - id: macos
+            os: macos-15
+            platform: darwin
+    name: Native build (${{ matrix.id }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 180
+    env:
+      TAG: ${{ needs.metadata.outputs.tag }}
+      VERSION: ${{ needs.metadata.outputs.version }}
+      PREFIX: ${{ needs.metadata.outputs.prefix }}
+      NATIVE_PLATFORM: ${{ matrix.platform }}
+    steps:
+      - name: Isolate job state before running Python
+        run: |
+          printf 'HERMES_HOME=%s/fork-home\nHERMES_RUNTIME_DIR=%s/fork-runtime\n' \
+            "$RUNNER_TEMP" "$RUNNER_TEMP" >> "$GITHUB_ENV"
+      - uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: ./.github/actions/setup-pm
+        id: pm
+        with:
+          toolchain: all
+          test-environment: 'true'
+          extras: '["keychain"]'
+      - name: Exercise native broker and release contracts (including Windows-marked tests)
+        env:
+          HERMES_PYTHON: ${{ steps.pm.outputs.python-path }}
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/nightly-logs" "$RUNNER_TEMP/proofs"
+          scripts/run_tests.sh \
+            tests/agent/test_project_command_execution.py \
+            tests/agent/test_project_secret_commands.py \
+            tests/agent/project_commands \
+            tests/hermes_cli/test_local_runtime_processes.py \
+            tests/hermes_cli/test_plugin_project_commands.py \
+            tests/scripts/fork_release \
+            --file-retries 0 -- -m 'not live' -q \
+            2>&1 | tee "$RUNNER_TEMP/nightly-logs/native-tests.log"
+      - name: Prepare complete bundled payload from committed source
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          test -z "$(git status --porcelain --untracked-files=normal)"
+          python scripts/bundles/desktop.py \
+            --distribution-config scripts/fork_release/distribution.json \
+            --commit "$GITHUB_SHA" --tag "$TAG" --variant bundled \
+            --work "$RUNNER_TEMP/job-work" --cache "$RUNNER_TEMP/job-cache" --prepare-only \
+            2>&1 | tee "$RUNNER_TEMP/nightly-logs/prepare.log"
+      - name: Build only the admitted prepared request (no signing credentials)
+        run: |
+          set -euo pipefail
+          python scripts/bundles/desktop.py --prepared "$RUNNER_TEMP/job-work/prepared.json" \
+            2>&1 | tee "$RUNNER_TEMP/nightly-logs/build.log"
+      - name: Collect final native packages, maps and exact feeds
+        run: |
+          set -euo pipefail
+          python -m scripts.fork_release.collect native \
+            --release apps/desktop/release --out "$RUNNER_TEMP/native-assets" \
+            --config scripts/fork_release/distribution.json --version "$VERSION" --platform "$NATIVE_PLATFORM" \
+            2>&1 | tee "$RUNNER_TEMP/nightly-logs/collect.log"
+      # Success-only assets: failed build legs never enter publisher custody.
+      - name: Upload successful final assets
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: fork-native-assets-${{ matrix.id }}
+          path: ${{ runner.temp }}/native-assets/*
+          if-no-files-found: error
+          retention-days: 14
+      - name: Preserve diagnostic logs even on failure (never publish these)
+        if: always()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: fork-native-logs-${{ matrix.id }}
+          path: ${{ runner.temp }}/nightly-logs/*.log
+          if-no-files-found: warn
+          retention-days: 14
+
+  smoke:
+    if: github.repository == 'GoatEXE/hermes-agent' && github.ref == 'refs/heads/feat/bitwarden-vault-secrets'
+    needs: [metadata, native]
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - id: windows-exe
+            os: windows-2025
+            build: windows
+            suffix: win-x64.exe
+          - id: windows-zip
+            os: windows-2025
+            build: windows
+            suffix: win-x64-portable.zip
+          - id: macos-dmg
+            os: macos-15
+            build: macos
+            suffix: mac-arm64.dmg
+          - id: macos-zip
+            os: macos-15
+            build: macos
+            suffix: mac-arm64.zip
+    # One format per fresh hosted OS account; never reuse or delete an old profile.
+    name: Fresh native installation (${{ matrix.id }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    env:
+      PREFIX: ${{ needs.metadata.outputs.prefix }}
+      SUFFIX: ${{ matrix.suffix }}
+      RECEIPT: ${{ matrix.id }}
+    steps:
+      - name: Isolate job state before running Python
+        run: |
+          printf 'HERMES_HOME=%s/fork-home\nHERMES_RUNTIME_DIR=%s/fork-runtime\n' \
+            "$RUNNER_TEMP" "$RUNNER_TEMP" >> "$GITHUB_ENV"
+      - uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: ./.github/actions/setup-pm
+        with:
+          toolchain: all
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          name: fork-native-assets-${{ matrix.build }}
+          path: ${{ runner.temp }}/native-assets
+      - name: Prepare locked existing tests-js driver dependencies
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/nightly-logs" "$RUNNER_TEMP/proofs"
+          node scripts/build/node-deps.mjs --source "$PWD" --workspace tests-js \
+            2>&1 | tee "$RUNNER_TEMP/nightly-logs/driver-deps.log"
+      - name: Install and launch exactly one format on this fresh VM
+        run: |
+          set -euo pipefail
+          python -m scripts.fork_release.smoke \
+            --artifact "$RUNNER_TEMP/native-assets/$PREFIX-$SUFFIX" \
+            --distribution-config "$GITHUB_WORKSPACE/scripts/fork_release/distribution.json" --commit "$GITHUB_SHA" \
+            --work "$RUNNER_TEMP/native-smoke" --out "$RUNNER_TEMP/proofs/$RECEIPT.json" \
+            2>&1 | tee "$RUNNER_TEMP/nightly-logs/smoke.log"
+      - name: Upload successful native proof separately from packages
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: fork-native-proofs-${{ matrix.id }}
+          path: ${{ runner.temp }}/proofs/${{ matrix.id }}.json
+          if-no-files-found: error
+          retention-days: 14
+      - name: Preserve installation diagnostics even on failure
+        if: always()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: fork-smoke-logs-${{ matrix.id }}
+          path: |
+            ${{ runner.temp }}/nightly-logs/*.log
+            ${{ runner.temp }}/native-smoke/native-smoke.log
+          if-no-files-found: warn
+          retention-days: 14
+
+  publish:
+    if: github.repository == 'GoatEXE/hermes-agent' && github.ref == 'refs/heads/feat/bitwarden-vault-secrets'
+    needs: [metadata, native, smoke]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    permissions:
+      contents: write
+    env:
+      TAG: ${{ needs.metadata.outputs.tag }}
+      GH_REPO: GoatEXE/hermes-agent
+      GH_HOST: github.com
+    steps:
+      - name: Isolate job state before running Python
+        run: |
+          printf 'HERMES_HOME=%s/fork-home\nHERMES_RUNTIME_DIR=%s/fork-runtime\n' \
+            "$RUNNER_TEMP" "$RUNNER_TEMP" >> "$GITHUB_ENV"
+      - uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: ./.github/actions/setup-pm
+        with:
+          toolchain: python
+          extras: '[]'
+      # No run-id or external repository: these are immutable artifacts of THIS run.
+      # Keep leg directories distinct so download cannot silently overwrite a collision.
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          pattern: fork-native-assets-*
+          path: ${{ runner.temp }}/incoming-assets
+          merge-multiple: false
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          pattern: fork-native-proofs-*
+          path: ${{ runner.temp }}/incoming-proofs
+          merge-multiple: false
+      - name: Merge without overwrite and admit all four native receipts
+        run: |
+          set -euo pipefail
+          python -m scripts.fork_release.collect merge \
+            --sources "$RUNNER_TEMP/incoming-assets/fork-native-assets-windows" \
+                      "$RUNNER_TEMP/incoming-assets/fork-native-assets-macos" \
+            --out "$RUNNER_TEMP/assembled-assets"
+          python -m scripts.fork_release.assembly \
+            --directory "$RUNNER_TEMP/assembled-assets" \
+            --receipts "$RUNNER_TEMP/incoming-proofs/fork-native-proofs-windows-exe/windows-exe.json" \
+                       "$RUNNER_TEMP/incoming-proofs/fork-native-proofs-windows-zip/windows-zip.json" \
+                       "$RUNNER_TEMP/incoming-proofs/fork-native-proofs-macos-dmg/macos-dmg.json" \
+                       "$RUNNER_TEMP/incoming-proofs/fork-native-proofs-macos-zip/macos-zip.json" \
+            --config scripts/fork_release/distribution.json --tag "$TAG" --commit "$GITHUB_SHA" \
+            > "$RUNNER_TEMP/admitted-assets.txt"
+      - name: Create fork-only prerelease without clobbering existing releases
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          # API failures abort; only a successful empty release listing means absent.
+          gh api --paginate --slurp "repos/$GH_REPO/releases?per_page=100" |
+            jq -e --arg tag "$TAG" '[.[][] | select(.tag_name == $tag)] | length == 0'
+          git ls-remote --tags origin "refs/tags/$TAG" "refs/tags/$TAG^{}" > "$RUNNER_TEMP/remote-tag.txt"
+          if [ -s "$RUNNER_TEMP/remote-tag.txt" ]; then
+            git fetch --no-tags origin "refs/tags/$TAG:refs/tags/$TAG"
+            test "$(git rev-parse "$TAG^{commit}")" = "$GITHUB_SHA"
+          fi
+          cat > "$RUNNER_TEMP/release-notes.md" <<'NOTES'
+          Manual unsigned preview of the GoatEXE Bitwarden feature branch; not an upstream release.
+
+          Windows x64: NSIS EXE and portable ZIP. macOS Apple Silicon: DMG and ZIP.
+          All four formats must pass native installation, launch and backend-readiness checks on this source commit.
+          These checks do not validate external credentials or a real vault.
+          Linux packaging exists but Linux installation verification/publication is pending; no Linux assets are included.
+
+          requireSignatures=false: these are unsigned, manual-install builds. Automatic updates are disabled,
+          including unsigned macOS updates. Windows SmartScreen and macOS Gatekeeper warnings are expected.
+          Inspect the source and checksums and use normal per-app operating-system approval if you choose to run it;
+          do not disable security protections globally. No signing or notarization claim is made.
+
+          Project host-command execution is an optional plugin capability. Installation does not enable it.
+          NOTES
+          assets=()
+          while IFS= read -r name; do
+            assets+=("$RUNNER_TEMP/assembled-assets/$name")
+          done < "$RUNNER_TEMP/admitted-assets.txt"
+          gh release create "$TAG" "${assets[@]}" --repo "$GH_REPO" --target "$GITHUB_SHA" \
+            --title "Hermes Bitwarden Preview $TAG" --prerelease --latest=false \
+            --notes-file "$RUNNER_TEMP/release-notes.md"
+      - name: Read back exact tag, prerelease metadata and every uploaded byte
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          git fetch --force --no-tags origin "refs/tags/$TAG:refs/tags/$TAG"
+          test "$(git rev-parse "$TAG^{commit}")" = "$GITHUB_SHA"
+          gh release view "$TAG" --repo "$GH_REPO" --json tagName,isPrerelease,isDraft,targetCommitish |
+            jq -e --arg tag "$TAG" --arg commit "$GITHUB_SHA" \
+              '.tagName == $tag and .isPrerelease == true and .isDraft == false and .targetCommitish == $commit'
+          mkdir "$RUNNER_TEMP/downloaded-release"
+          gh release download "$TAG" --repo "$GH_REPO" --dir "$RUNNER_TEMP/downloaded-release"
+          python -m scripts.fork_release.collect verify \
+            --expected "$RUNNER_TEMP/assembled-assets" --downloaded "$RUNNER_TEMP/downloaded-release"

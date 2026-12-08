@@ -8,6 +8,7 @@ import { isMain } from './utils.mjs'
 import { readPackagingInputs, preparationRequired } from './prepared-packaging.mjs'
 import { readNativeInputs } from './prepared-native-deps.mjs'
 import { pinnedPackageRoot } from './prepare-packaging-tools.mjs'
+import { readDistributionInput, writeDistributionBuilderConfig } from './distribution-packaging.mjs'
 
 const source = path.resolve(import.meta.dirname, '../../..')
 const app = path.join(source, 'apps/desktop')
@@ -137,11 +138,15 @@ export function runElectronBuilder(args, { spawn = spawnSync } = {}) {
   args = args.filter(arg => arg !== '--validate-only')
   const manifest = takeOption(args, '--prepared')
   const nativeDeps = takeOption(args, '--native-deps')
+  const distributionFile = takeOption(args, '--distribution-config')
+  if (distributionFile && !manifest) throw preparationRequired('Distribution packaging requires --prepared')
   if (validateOnly && !manifest) throw preparationRequired('--validate-only requires --prepared')
   if (!manifest) return runSourceBuilds(args, nativeDeps, spawn)
   const platform = selectedPlatform(args)
   const arch = args.find(arg => architectures.includes(arg))?.slice(2) || process.arch
   const inputs = readPackagingInputs(manifest, source, `${platform}-${arch}`)
+  if (Boolean(distributionFile) !== Boolean(inputs.distributionSha256)) throw preparationRequired('Distribution packaging identity mismatch')
+  const distribution = distributionFile ? readDistributionInput(distributionFile, inputs.distributionSha256) : null
   validatePreparedBuilderArgs(args, inputs)
   if (!nativeDeps) throw preparationRequired('--native-deps is required with --prepared')
   readNativeInputs({ source, nativeDeps, platform, arch })
@@ -161,8 +166,10 @@ export function runElectronBuilder(args, { spawn = spawnSync } = {}) {
     HERMES_PREPARED_NATIVE_DEPS: nativeDeps, HERMES_PREPARED_TARGET: inputs.target }
   if (inputs.dmgbuild) env.CUSTOM_DMGBUILD_PATH = inputs.dmgbuild
   if (inputs.windows?.dotnetRoot) env.DOTNET_ROOT = inputs.windows.dotnetRoot
+  const config = distribution ? writeDistributionBuilderConfig(source, path.join(app, 'build'), distribution, sourceFormats(args)[0])
+    : 'electron-builder.config.cjs'
   const result = spawn(process.execPath, [...preloads, path.join(builder, bin), ...args,
-    '--config', 'electron-builder.config.cjs', '--publish', 'never', `-c.electronDist=${inputs.electron}`,
+    '--config', config, '--publish', 'never', `-c.electronDist=${inputs.electron}`,
     ...toolsetArguments(inputs)], { cwd: app, stdio: 'inherit', env })
   if (result.error) throw result.error
   return result.status ?? 1
@@ -171,7 +178,7 @@ export function runElectronBuilder(args, { spawn = spawnSync } = {}) {
 /** @param {string[]} args @returns {string[]} */
 function sourceFormats(args) {
   if (args.includes('--dir')) return ['dir']
-  const formats = args.filter(arg => ['dmg', 'zip', 'msix', 'AppImage', 'deb', 'rpm'].includes(arg))
+  const formats = args.filter(arg => ['dmg', 'zip', 'nsis', 'msix', 'AppImage', 'deb', 'rpm'].includes(arg))
   const platform = selectedPlatform(args)
   return formats.length ? formats : platform === 'darwin' ? ['dmg', 'zip'] : platform === 'win32' ? ['msix'] : ['AppImage']
 }

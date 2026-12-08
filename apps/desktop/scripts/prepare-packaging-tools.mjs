@@ -1,5 +1,8 @@
 #!/usr/bin/env node
 import fs from 'node:fs'
+import { readDistributionInput } from './distribution-packaging.mjs'
+import distributionPolicy from '../distribution.cjs'
+import { prepareNsisToolset } from './nsis-packaging.mjs'
 import path from 'node:path'
 import { createRequire } from 'node:module'
 import { pathToFileURL } from 'node:url'
@@ -72,7 +75,7 @@ export function markIconsToolsetCommonJS(out) {
  * @param {{ source: string, out: string, cache: string, target?: string, formats?: string[], dmgbuild?: string }} options
  * @returns {Promise<string>}
  */
-async function preparePackagingTools({ source, out, cache, target = `${process.platform}-${process.arch}`, formats, dmgbuild }) {
+async function preparePackagingTools({ source, out, cache, target = `${process.platform}-${process.arch}`, formats, dmgbuild, distributionConfig }) {
   source = fs.realpathSync(source)
   out = path.resolve(out)
   cache = path.resolve(cache)
@@ -82,16 +85,19 @@ async function preparePackagingTools({ source, out, cache, target = `${process.p
   const builderRoot = pinnedPackageRoot(source, 'app-builder-lib')
   pinnedPackageRoot(source, 'electron-builder')
   const require = createRequire(path.join(source, 'apps/desktop/package.json'))
-  const config = require(path.join(source, 'apps/desktop/electron-builder.config.cjs'))
+  const baseConfig = require(path.join(source, 'apps/desktop/electron-builder.config.cjs'))
+  const distribution = distributionConfig ? readDistributionInput(distributionConfig) : null
+  const config = distribution ? distributionPolicy.distributionBuilderConfig(baseConfig, distribution.config,
+    process.platform === 'win32' ? 'nsis' : process.platform === 'linux' ? 'AppImage' : 'dmg') : baseConfig
   formats ??= process.platform === 'win32' ? ['msix'] : process.platform === 'darwin' ? ['dmg', 'zip'] : ['AppImage']
   if (process.env.CUSTOM_DMGBUILD_PATH) throw new Error('Preparation must select the pinned dmgbuild supplier, not CUSTOM_DMGBUILD_PATH')
-  const supported = process.platform === 'win32' ? ['dir', 'msix', 'zip'] : process.platform === 'darwin' ? ['dir', 'dmg', 'zip'] : ['dir', 'AppImage', 'deb', 'rpm', 'zip']
+  const supported = process.platform === 'win32' ? ['dir', 'nsis', 'msix', 'zip'] : process.platform === 'darwin' ? ['dir', 'dmg', 'zip'] : ['dir', 'AppImage', 'deb', 'rpm', 'zip']
   if (formats.some(format => !supported.includes(format))) throw new Error(`Unsupported prepared package formats: ${formats.join(', ')}`)
   const dmg = formats.includes('dmg') ? prepareDmgbuild({ source, out, cache, binary: dmgbuild }) : null
   const previousCache = process.env.ELECTRON_BUILDER_CACHE
   process.env.ELECTRON_BUILDER_CACHE = path.join(cache, 'builder')
   try {
-    return await acquirePackagingTools({ source, out, cache, target, formats, builderRoot, config, dmgbuild: dmg })
+    return await acquirePackagingTools({ source, out, cache, target, formats, builderRoot, config, dmgbuild: dmg, distribution })
   } finally {
     if (previousCache === undefined) delete process.env.ELECTRON_BUILDER_CACHE
     else process.env.ELECTRON_BUILDER_CACHE = previousCache
@@ -102,7 +108,7 @@ async function preparePackagingTools({ source, out, cache, target = `${process.p
  * @param {{ source: string, out: string, cache: string, target: string, formats: string[], builderRoot: string, config: import('app-builder-lib').Configuration, dmgbuild: string | null }} options
  * @returns {Promise<string>}
  */
-async function acquirePackagingTools({ source, out, cache, target, formats, builderRoot, config, dmgbuild }) {
+async function acquirePackagingTools({ source, out, cache, target, formats, builderRoot, config, dmgbuild, distribution }) {
   /** @param {string} relative */
   const load = (relative) => import(pathToFileURL(path.join(builderRoot, 'dist', relative)).href)
   const [electronGet, sevenZip, icons] = await Promise.all([
@@ -150,18 +156,23 @@ async function acquirePackagingTools({ source, out, cache, target, formats, buil
     const tools = await appimage.getAppImageTools(config.toolsets?.appimage, Arch[packagingTargetArch(target)], resourcesDir)
     toolsets.appimage = copyTool(path.dirname(tools.mksquashfs), path.join(out, 'appimage'))
   }
+  if (formats.includes('nsis')) {
+    toolsets.nsis = await prepareNsisToolset({ out, resourcesDir, load })
+  }
   if (formats.some(format => format === 'deb' || format === 'rpm')) {
     const fpm = await load('toolsets/fpm.js')
     toolsets.fpm = copyTool(path.dirname(await fpm.getFpmPath(config.toolsets?.fpm, resourcesDir)), path.join(out, 'fpm'))
   }
-  return publishPackagingInputs({ source, out, target, formats, electron, toolsets, windows, dmgbuild })
+  return publishPackagingInputs({ source, out, target, formats, electron, toolsets, windows, dmgbuild,
+    distributionSha256: distribution?.sha256 })
 }
 
 if (isMain(import.meta.url)) {
   const { values } = parseArgs({ options: {
     source: { type: 'string' }, out: { type: 'string' }, cache: { type: 'string' }, target: { type: 'string' },
     format: { type: 'string', multiple: true }, dmgbuild: { type: 'string' },
+    'distribution-config': { type: 'string' },
   } })
   if (!values.source || !values.out || !values.cache) throw new Error('Usage: prepare-packaging-tools.mjs --source REPO --out WORK/packager --cache CACHE/packager [--target same-OS-target] [--format FORMAT] [--dmgbuild PM_BINARY]')
-  console.log(await preparePackagingTools({ source: values.source, out: values.out, cache: values.cache, target: values.target, formats: values.format, dmgbuild: values.dmgbuild }))
+  console.log(await preparePackagingTools({ source: values.source, out: values.out, cache: values.cache, target: values.target, formats: values.format, dmgbuild: values.dmgbuild, distributionConfig: values['distribution-config'] }))
 }

@@ -3,8 +3,8 @@ import path from 'node:path'
 import { createHash } from 'node:crypto'
 
 /** @typedef {{ path: string, digest: string }} PreparedFile */
-/** @typedef {{ sevenZip?: string, icons?: string, winCodeSign?: string, appimage?: string, fpm?: string }} PackagingToolsets */
-/** @typedef {{ schema: number, source: string, out: string, identity: string, target: string, formats: string[], electron: string, toolsets: PackagingToolsets, windows: import('./windows-bundle-tools.mjs').WindowsBundleTools | null, dmgbuild: string | null, files: PreparedFile[] }} PreparedPackaging */
+/** @typedef {{ sevenZip?: string, icons?: string, winCodeSign?: string, nsis?: string, appimage?: string, fpm?: string }} PackagingToolsets */
+/** @typedef {{ schema: number, source: string, out: string, identity: string, target: string, formats: string[], electron: string, toolsets: PackagingToolsets, windows: import('./windows-bundle-tools.mjs').WindowsBundleTools | null, dmgbuild: string | null, files: PreparedFile[], distributionSha256?: string }} PreparedPackaging */
 
 /** @param {string} message @returns {Error} */
 export function preparationRequired(message) {
@@ -51,7 +51,7 @@ export function treeDigest(root) {
 /** @param {string} source @returns {string} */
 export function packagingIdentity(source) {
   const files = ['pnpm-lock.yaml', 'apps/desktop/package.json', 'apps/desktop/electron-builder.config.cjs']
-  const recipe = ['prepare-packaging-tools.mjs', 'prepared-packaging.mjs', 'prepare-dmgbuild.mjs', 'prepare_dmgbuild.py', 'windows-bundle-tools.mjs', 'run-electron-builder.mjs']
+  const recipe = ['prepare-packaging-tools.mjs', 'prepared-packaging.mjs', 'prepare-dmgbuild.mjs', 'prepare_dmgbuild.py', 'windows-bundle-tools.mjs', 'run-electron-builder.mjs', 'distribution-packaging.mjs', 'nsis-packaging.mjs', '../distribution.cjs']
   return createHash('sha256').update(JSON.stringify([
     ...files.map(file => fileDigest(path.join(source, file))),
     ...recipe.map(file => fileDigest(path.join(import.meta.dirname, file))),
@@ -89,6 +89,7 @@ export async function publishPackagingInputs(inputs) {
     identity: packagingIdentity(inputs.source), target: inputs.target,
     formats: inputs.formats, electron: inputs.electron, toolsets: inputs.toolsets,
     windows: inputs.windows ?? null, dmgbuild: inputs.dmgbuild ?? null, files,
+    ...(inputs.distributionSha256 ? { distributionSha256: inputs.distributionSha256 } : {}),
   }
   const manifest = path.join(out, 'prepared.json')
   fs.writeFileSync(`${manifest}.tmp`, JSON.stringify(result, null, 2) + '\n')
@@ -114,6 +115,7 @@ export function readPackagingInputs(manifest, source, target = `${process.platfo
     if (result.formats.some(format => format !== 'dir') && (!result.toolsets.sevenZip || !result.toolsets.icons)) {
       throw preparationRequired('Missing archive or icon tool selection')
     }
+    if (result.formats.includes('nsis') && !result.toolsets.nsis) throw preparationRequired('Missing admitted NSIS toolset')
     const required = [result.electron, ...Object.values(result.toolsets)]
     if (target.startsWith('win32-')) {
       if (!result.windows || !result.toolsets.winCodeSign || !result.windows.dotnetRoot) throw preparationRequired('Missing Windows tool selection')

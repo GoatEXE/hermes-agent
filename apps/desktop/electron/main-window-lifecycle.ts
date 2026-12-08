@@ -62,7 +62,7 @@ export function handleSecondInstance<T extends MainWindowLike>(
   // SSH-started sessions). Checked before deep links so a carried `hermes://`
   // URL still routes normally when no flag is present.
   if (hasClosePreviewFlag(argv)) {
-    deps.handleDeepLink('hermes://close-preview')
+    deps.handleDeepLink(`${deps.deepLinkSchemes.includes('hermes') ? 'hermes' : deps.deepLinkSchemes[0]}://close-preview`)
   }
 
   const url = extractDeepLink(argv, deps.deepLinkSchemes)

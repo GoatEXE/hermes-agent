@@ -233,3 +233,27 @@ def test_failed_setup_never_runs_child_and_releases_handles(tmp_path, monkeypatc
             proc._handle.Close()
         for job in jobs:
             job.close()
+
+
+@pytest.mark.platforms("windows")
+def test_terminate_and_wait_is_a_whole_job_completion_barrier(tmp_path):
+    from hermes_cli.local_runtime.processes import spawn_server
+    from tests.waiting import wait_until
+
+    script = tmp_path / "job tree.py"
+    script.write_text(_SCRIPT)
+    identities = []
+    proc, job = spawn_server([sys.executable, str(script), str(tmp_path), "router"],
+                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    try:
+        assert wait_until(lambda: (tmp_path / "grandchild.json").exists(), timeout=10)
+        identities = [_read(tmp_path / f"{name}.json") for name in ("router", "grandchild")]
+        job.terminate_and_wait(timeout=10)
+        assert all(not _alive(identity) for identity in identities)
+        proc.wait(timeout=5)
+        job.terminate_and_wait(timeout=10)
+    finally:
+        job.close()
+        for identity in identities:
+            _kill(identity)
+        proc.wait(timeout=10)

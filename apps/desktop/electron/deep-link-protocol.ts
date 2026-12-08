@@ -6,6 +6,27 @@
  * through argv / second-instance still route normally.
  */
 
+import type { InstallStamp } from './install-stamp'
+
+/** A fork never claims the official handler, even when launched with a dev server. */
+export function resolveDeepLinkPolicy(
+  stamp: Pick<InstallStamp, 'releaseDistribution'> | null,
+  devServer: boolean
+): { protocol: string; schemes: string[] } {
+  const forkProtocol = stamp?.releaseDistribution?.config.identity.cliName
+  const protocol = forkProtocol || (devServer ? 'hermes-dev' : 'hermes')
+
+  return { protocol, schemes: forkProtocol ? [forkProtocol] : devServer ? ['hermes-dev', 'hermes'] : ['hermes'] }
+}
+
+export function queuedDeepLinkUrl(
+  queued: { kind: string; name: string; params: Record<string, string> },
+  protocol: string
+): string {
+  return `${protocol}://${queued.kind}/${encodeURIComponent(queued.name)}` +
+    (Object.keys(queued.params).length ? '?' + new URLSearchParams(queued.params).toString() : '')
+}
+
 export interface ProtocolRegistrar {
   setAsDefaultProtocolClient: (protocol: string, path?: string, args?: string[]) => boolean
 }

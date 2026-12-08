@@ -220,8 +220,9 @@ import { liveWindowState, overlayWindowState } from './connection-window-state'
 import { describeCrashReason, installCrashForensics } from './crash-forensics'
 import { adoptServedDashboardToken } from './dashboard-token'
 import { resolveDesktopUserData } from './data-paths'
-import { extractDeepLink, handleLaunchDeepLink, registerDeepLinkProtocol as registerDeepLinkProtocolWith } from './deep-link-protocol'
+import { extractDeepLink, handleLaunchDeepLink, queuedDeepLinkUrl, registerDeepLinkProtocol as registerDeepLinkProtocolWith, resolveDeepLinkPolicy } from './deep-link-protocol'
 import { createPreflightGatewayRunner, DEFAULT_PLUGINS_BOOT_MESSAGE, DEFAULT_PLUGINS_BOOT_PHASE, DEFAULT_PLUGINS_POOL_PREFLIGHT_TIMEOUT_SECONDS } from './default-plugins-preflight'
+import { withExternalCliProvisioning } from './desktop-cli-policy'
 import { loadOrCreateInstallationId, sshOwnershipId } from './desktop-installation'
 import { formatDesktopLogLine, formatLogStamp } from './desktop-log-line'
 import {
@@ -665,6 +666,7 @@ import { ChannelStrategy } from './updater/channel-strategy'
 import { verifyPreparedChannelInstaller } from './updater/channel-windows-host'
 import { type CheckoutStrategy, createCheckoutStrategy } from './updater/checkout'
 import { readSourceUpdate, sourceChannelName, type SourceUpdate } from './updater/checkout-source'
+import { createDistributionStrategy, parseReleaseDistribution } from './updater/distribution-client'
 import { createElectronUpdaterStrategy, type ElectronUpdaterClientDeps } from './updater/electron-updater-client'
 import { ExternalStrategy } from './updater/external'
 import { readUpdatesFeedBaseFromConfig, resolveFeedBaseUrl } from './updater/feed-config'
@@ -3423,10 +3425,6 @@ let updateInFlight = false
 
 // ── bundled / App Installer helpers ─────────────────────────────────────────
 
-/**
- * Keep the native updater instance alive across check, download and install.
- * Its identity comes from the packaged app, not its optional Python payload.
- */
 const updateOperation: UpdateOperation = new UpdateOperation(createPackagedUpdateStrategy)
 
 const desktopMetrics: DesktopSharedMetrics = registerDesktopSharedMetrics()
@@ -3436,6 +3434,10 @@ function resolvePackagedUpdateStrategy(): Promise<UpdaterStrategy | null> {
 }
 
 async function createPackagedUpdateStrategy(): Promise<UpdaterStrategy | null> {
+  if (parseReleaseDistribution(INSTALL_STAMP)) {
+    return createNativePackagedStrategy('electron-updater')
+  }
+
   const mechanism = resolveUpdaterMechanism({
     platform: process.platform,
     updateMechanism: INSTALL_STAMP?.updateMechanism,
@@ -3485,7 +3487,7 @@ function createNativePackagedStrategy(
     const deps: ElectronUpdaterClientDeps = {
       channel: resolveUpdaterChannelFromStamp(),
       light: isLightVariant(),
-      feedBaseUrl: resolveDesktopFeedBaseUrl(),
+      feedBaseUrl: parseReleaseDistribution(INSTALL_STAMP) ? '' : resolveDesktopFeedBaseUrl(),
       appVersion: app.getVersion(),
       log: rememberLog,
       emitProgress: emitUpdateProgress,
@@ -3493,7 +3495,9 @@ function createNativePackagedStrategy(
       onInstallFailure: restoreBundledBackend
     }
 
-    return createElectronUpdaterStrategy(deps, target)
+    const distribution = parseReleaseDistribution(INSTALL_STAMP)
+
+    return distribution ? createDistributionStrategy(distribution, process.platform, deps) : createElectronUpdaterStrategy(deps, target)
   }
 
   if (mechanism === 'app-installer') {
@@ -3655,11 +3659,6 @@ function resolveCheckoutUpdateStrategy(): CheckoutStrategy {
   })
 }
 
-/**
- * The App Installer feed base URL for a bundled MSIX install: config.yaml's
- * `updates.desktop_feed_base_url`, else Windows' registered App Installer
- * source.
- */
 function resolveDesktopFeedBaseUrl(): string {
   return resolveFeedBaseUrl(readUpdatesFeedBaseFromConfig(path.join(HERMES_HOME, 'config.yaml')))
 }
@@ -4809,9 +4808,11 @@ async function resolveHermesBackend(backendArgs: string[], progress?: typeof adv
   const payload = await runnableBundledPayload(rememberLog, progress)
 
   if (payload) {
-    if (shouldProvisionBundledCliLinks(payload.root, rememberLog)) {
-      provisionCliLinks(payload.commands, path.join(os.homedir(), '.local', 'bin'), rememberLog)
-    }
+    withExternalCliProvisioning(INSTALL_STAMP, () => {
+      if (shouldProvisionBundledCliLinks(payload.root, rememberLog)) {
+        provisionCliLinks(payload.commands, path.join(os.homedir(), '.local', 'bin'), rememberLog)
+      }
+    })
 
     return {
       kind: 'python',
@@ -17079,9 +17080,7 @@ ipcMain.handle('hermes:vscode-theme:search', async (_event, query) => searchMark
 // running app. Three delivery paths: macOS 'open-url',
 // Win/Linux running-app 'second-instance' (argv), Win/Linux cold-start argv.
 // ---------------------------------------------------------------------------
-const HERMES_PROTOCOL = DEV_SERVER ? 'hermes-dev' : 'hermes'
-/** Schemes accepted when parsing inbound URLs (dev accepts both). */
-const DEEPLINK_SCHEMES = DEV_SERVER ? ['hermes-dev', 'hermes'] : ['hermes']
+const { protocol: HERMES_PROTOCOL, schemes: DEEPLINK_SCHEMES } = resolveDeepLinkPolicy(INSTALL_STAMP, Boolean(DEV_SERVER))
 let _pendingDeepLink = null
 let _rendererReadyForDeepLink = false
 // Set by sendOpenUpdatesRequested() when the renderer cannot hear it yet.
@@ -17197,10 +17196,7 @@ ipcMain.handle('hermes:deep-link-ready', () => {
   if (_pendingDeepLink) {
     const queued = _pendingDeepLink
     _pendingDeepLink = null
-    handleDeepLink(
-      `${HERMES_PROTOCOL}://${queued.kind}/${encodeURIComponent(queued.name)}` +
-        (Object.keys(queued.params).length ? '?' + new URLSearchParams(queued.params).toString() : '')
-    )
+    handleDeepLink(queuedDeepLinkUrl(queued, HERMES_PROTOCOL))
   }
 
   return { ok: true }

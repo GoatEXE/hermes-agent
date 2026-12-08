@@ -23,7 +23,7 @@ def record(name):
     temp = target.with_suffix('.tmp')
     temp.write_text(json.dumps({'pid': p.pid, 'created': p.create_time()}))
     temp.replace(target)
-record(role)
+record('router' if role == 'nested-router' else role)
 if role == 'owner':
     from hermes_cli.local_runtime.processes import spawn_server
     proc, job = spawn_server([sys.executable, __file__, str(root), 'router'],
@@ -37,8 +37,13 @@ if role == 'owner':
     (root / 'closed').write_text('closed')
     while not (root / 'exit').exists():
         time.sleep(.02)
-elif role == 'router':
-    subprocess.Popen([sys.executable, __file__, str(root), 'grandchild'])
+elif role in ('router', 'nested-router'):
+    command = [sys.executable, __file__, str(root), 'grandchild']
+    if role == 'nested-router':
+        from hermes_cli.local_runtime.processes import spawn_server
+        nested_proc, nested_job = spawn_server(command)
+    else:
+        subprocess.Popen(command)
     time.sleep(90)
 else:
     time.sleep(90)
@@ -142,7 +147,8 @@ def test_owner_exit_kills_router_tree_not_external(tmp_path, stop_mode, nested):
 
 @pytest.mark.platforms("windows")
 @pytest.mark.parametrize('failure', ['assign', 'resume', 'popen', 'configure'])
-def test_failed_setup_never_runs_child_and_releases_handles(tmp_path, monkeypatch, failure):
+@pytest.mark.parametrize('tracked', [False, True])
+def test_failed_setup_never_runs_child_and_releases_handles(tmp_path, monkeypatch, failure, tracked):
     import ctypes
     from ctypes import wintypes
     from hermes_cli.local_runtime import processes
@@ -210,9 +216,12 @@ def test_failed_setup_never_runs_child_and_releases_handles(tmp_path, monkeypatc
     try:
         with pytest.raises((OSError, KeyboardInterrupt)):
             processes.spawn_server(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                                   stderr=subprocess.PIPE)
+                                   stderr=subprocess.PIPE, completion_barrier=tracked)
         assert not marker.exists()
         assert jobs and jobs[0]._handle is None
+        if jobs[0]._lifetime is not None:
+            assert not jobs[0]._lifetime.thread.is_alive()
+            assert not jobs[0]._lifetime.handles and jobs[0]._lifetime.port is None
         for proc in children:
             assert proc.poll() is not None, 'failed setup left a live suspended child'
             assert all(stream.closed for stream in (proc.stdin, proc.stdout, proc.stderr))
@@ -297,14 +306,98 @@ def _windows_job_probe(job):
 
 
 @pytest.mark.platforms("windows")
-def test_terminate_and_wait_is_a_whole_job_completion_barrier(tmp_path, monkeypatch):
-    from hermes_cli.local_runtime.processes import spawn_server
+@pytest.mark.parametrize("failure", ["membership", "wait"])
+def test_job_cleanup_refusal_releases_member_handles(monkeypatch, failure):
+    import ctypes
+    from ctypes import wintypes
+    from hermes_cli.local_runtime.processes import ProcessCleanupUnconfirmed, spawn_server
+
+    proc, job = spawn_server([sys._base_executable, "-c", "import time; time.sleep(90)"])
+    assert job is not None
+    handles = []
+    open_process = job._api.OpenProcess
+
+    def track_handle(*args):
+        handle = open_process(*args)
+        if handle:
+            handles.append(handle)
+        return handle
+
+    monkeypatch.setattr(job._api, "OpenProcess", track_handle)
+    if failure == "membership":
+        monkeypatch.setattr(job._api, "IsProcessInJob", lambda *args: False)
+    else:
+        monkeypatch.setattr(job._api, "WaitForSingleObject", lambda *args: 0xFFFFFFFF)
+    try:
+        with pytest.raises(ProcessCleanupUnconfirmed):
+            job.terminate_and_wait(timeout=10)
+        assert not job._drained
+        assert handles
+        info = job._api.GetHandleInformation
+        info.argtypes = [wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD)]
+        info.restype = wintypes.BOOL
+        for handle in handles:
+            flags = wintypes.DWORD()
+            assert not info(handle, ctypes.byref(flags)), "cleanup leaked a member handle"
+        proc.wait(timeout=10)  # Capture/verification refusal still terminates the real job.
+    finally:
+        job.close()
+        proc.wait(timeout=10)
+        proc._handle.Close()
+
+
+@pytest.mark.platforms("windows")
+def test_job_cleanup_refuses_an_uncaptured_birth(monkeypatch):
+    from hermes_cli.local_runtime.processes import ProcessCleanupUnconfirmed, spawn_server
+
+    proc, job = spawn_server([sys._base_executable, "-c", "import time; time.sleep(90)"])
+    assert job is not None
+    children = []
+    terminate = job._api.TerminateJobObject
+
+    def terminate_after_birth(handle, exit_code):
+        # A real additional job member arrives after the cleanup's last PID snapshot.
+        # It cannot be covered by waiting on only that snapshot, even if accounting
+        # already reads zero after termination. Do not acknowledge this unsafe race.
+        child = subprocess.Popen([sys._base_executable, "-c", "pass"], creationflags=0x00000004)
+        children.append(child)
+        # Bypass our caller-side admission fence to model an OS-inherited birth.
+        assert job._api.AssignProcessToJobObject(handle, int(child._handle))
+        return terminate(handle, exit_code)
+
+    monkeypatch.setattr(job._api, "TerminateJobObject", terminate_after_birth)
+    try:
+        with pytest.raises(ProcessCleanupUnconfirmed):
+            job.terminate_and_wait(timeout=10)
+        assert not job._drained
+        monkeypatch.setattr(job._api, "TerminateJobObject", terminate)
+        for child in [proc] + children:
+            child.wait(timeout=10)
+        with pytest.raises(ProcessCleanupUnconfirmed):
+            job.terminate_and_wait(timeout=10)  # An empty retry cannot certify the missed birth.
+    finally:
+        job.close()
+        for child in [proc] + children:
+            if child.poll() is None:
+                child.kill()  # Also clean up a suspended child if its assignment failed.
+            child.wait(timeout=10)
+            child._handle.Close()
+
+
+@pytest.mark.platforms("windows")
+@pytest.mark.parametrize('nested', [False, True])
+@pytest.mark.parametrize('tracked', [False, True])
+def test_terminate_and_wait_is_a_whole_job_completion_barrier(tmp_path, monkeypatch, nested, tracked):
+    from hermes_cli.local_runtime.processes import ProcessCleanupUnconfirmed, spawn_server
     from tests.waiting import wait_until
 
     script = tmp_path / "job tree.py"
     script.write_text(_SCRIPT)
     identities = []
-    proc, job = spawn_server([sys.executable, str(script), str(tmp_path), "router"],
+    proc, job = spawn_server([sys.executable, str(script), str(tmp_path),
+                              'nested-router' if nested else 'router'],
+                             completion_barrier=tracked,
+                             env=dict(os.environ, PYTHONPATH=str(Path(__file__).resolve().parents[2])),
                              stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     try:
         assert wait_until(lambda: (tmp_path / "grandchild.json").exists(), timeout=10)
@@ -331,12 +424,12 @@ def test_terminate_and_wait_is_a_whole_job_completion_barrier(tmp_path, monkeypa
             return result
 
         monkeypatch.setattr(_pswindows.cext, "proc_wait", observe_kernel_wait)
-        job.terminate_and_wait(timeout=10)
         try:
+            job.terminate_and_wait(timeout=10)
             assert all(not _alive(identity) for identity in identities)
-        except AssertionError:
-            # All extra post-termination syscalls occur AFTER the unchanged immediate
-            # assertion failed, so diagnostics cannot turn the barrier into an eventual wait.
+        except (AssertionError, ProcessCleanupUnconfirmed):
+            # Extra post-termination syscalls run only after cleanup refused or the
+            # unchanged immediate assertion failed, never as an eventual-wait oracle.
             print("[windows-job-barrier-probe]", json.dumps({
                 "psutil_version": psutil.__version__, "receipts": identities,
                 "launcher_pid": proc.pid, "before": before, "kernel_waits": kernel_waits,
@@ -351,3 +444,204 @@ def test_terminate_and_wait_is_a_whole_job_completion_barrier(tmp_path, monkeypa
         for identity in identities:
             _kill(identity)
         proc.wait(timeout=10)
+
+
+def test_barrier_refuses_historical_members_missing_before_first_snapshot(monkeypatch):
+    """Accounting inactivity cannot stand in for an omitted native process wait."""
+    import threading
+    from types import SimpleNamespace
+    from hermes_cli.local_runtime.processes import _WindowsJob, ProcessCleanupUnconfirmed
+
+    job = object.__new__(_WindowsJob)
+    job._lock = threading.Lock()
+    job._drained = job._cleanup_started = False
+    job._lifetime = None
+    job._handle = 99
+    killed, waited = [], []
+    job._api = SimpleNamespace(TerminateJobObject=lambda *args: killed.append(args) or True,
+                               CloseHandle=lambda *args: True,
+                               WaitForSingleObject=lambda handle, ms: waited.append(handle) or 0)
+    monkeypatch.setattr(job, '_accounting', lambda: SimpleNamespace(
+        TotalProcesses=2, ActiveProcesses=0 if killed else 1))
+    monkeypatch.setattr(job, '_process_ids', lambda deadline: (101,))
+    monkeypatch.setattr(job, '_retain_member', lambda pid, handles: handles.setdefault(pid, pid))
+    with pytest.raises(ProcessCleanupUnconfirmed):
+        job.terminate_and_wait(timeout=0.1)
+    assert killed
+    assert not job._drained
+
+
+@pytest.mark.parametrize('wait_result', [0, 258])
+@pytest.mark.parametrize('missing_notification', [False, True])
+def test_lifetime_barrier_waits_inactive_members_not_only_current_snapshot(
+        monkeypatch, wait_result, missing_notification):
+    import threading
+    from types import SimpleNamespace
+    from hermes_cli.local_runtime.processes import _WindowsJob, _LifetimeMembers, ProcessCleanupUnconfirmed
+
+    job = object.__new__(_WindowsJob)
+    job._lock = threading.Lock()
+    job._drained = job._cleanup_started = False
+    job._handle = 99
+    tracker = object.__new__(_LifetimeMembers)
+    tracker.job = job
+    tracker.handles = {101: 1001, 102: 1002}
+    if missing_notification:
+        del tracker.handles[102]
+    tracker.guard = threading.Condition()
+    tracker.failed = False
+    tracker.stopped = threading.Event()
+    tracker.thread = tracker.port = None
+    job._lifetime = tracker
+    killed, waited, closed = [], [], []
+
+    def wait(handle, ms):
+        waited.append(handle)
+        return wait_result if handle == 1002 else 0
+
+    job._api = SimpleNamespace(TerminateJobObject=lambda *args: killed.append(args) or True,
+                               CloseHandle=lambda handle: closed.append(handle) or True,
+                               WaitForSingleObject=wait)
+    monkeypatch.setattr(job, '_accounting', lambda: SimpleNamespace(
+        TotalProcesses=2, ActiveProcesses=0 if killed else 1))
+    monkeypatch.setattr(job, '_process_ids', lambda deadline: (101,))
+    if wait_result or missing_notification:
+        with pytest.raises(ProcessCleanupUnconfirmed):
+            job.terminate_and_wait(timeout=0.1)
+        with pytest.raises(ProcessCleanupUnconfirmed):
+            job.terminate_and_wait()  # No empty retry acknowledges the missing native completion.
+    else:
+        job.terminate_and_wait()
+        job.terminate_and_wait()
+    assert killed
+    assert job._drained == (wait_result == 0 and not missing_notification)
+    assert waited == ([] if missing_notification else [1001, 1002])
+    assert closed == ([1001] if missing_notification else [1001, 1002])
+    assert not tracker.handles and tracker.stopped.is_set()
+
+
+@pytest.mark.platforms('windows')
+@pytest.mark.parametrize('tracked', [False, True])
+def test_historical_terminated_member_requires_lifetime_proof(monkeypatch, tracked):
+    from hermes_cli.local_runtime.processes import ProcessCleanupUnconfirmed, spawn_server
+
+    root, job = spawn_server([sys._base_executable, '-c', 'import threading; threading.Event().wait(90)'],
+                             completion_barrier=tracked)
+    child = subprocess.Popen([sys._base_executable, '-c', 'pass'], creationflags=0x00000004)
+    waits = []
+    try:
+        # Synchronous suspended admission makes this deterministic: the historical
+        # member is retained before external termination, not discovered by polling.
+        job.assign(child)
+        child.kill()
+        child.wait(timeout=10)
+        before = _windows_job_probe(job)
+        assert before['total'] == 2 and before['active'] == 1
+        original_wait = job._api.WaitForSingleObject
+
+        def observe_wait(handle, milliseconds):
+            waits.append(handle)
+            return original_wait(handle, milliseconds)
+
+        monkeypatch.setattr(job._api, 'WaitForSingleObject', observe_wait)
+        if tracked:
+            historical_handle = job._lifetime.handles[child.pid]
+            job.terminate_and_wait(timeout=10)
+            assert historical_handle in waits
+            assert job._drained
+            assert not job._lifetime.thread.is_alive()
+            # No eventual wait substitutes for the tracked completion barrier.
+            assert root.poll() is not None and child.poll() is not None
+        else:
+            with pytest.raises(ProcessCleanupUnconfirmed):
+                job.terminate_and_wait(timeout=0.1)
+            assert not job._drained
+            root.wait(timeout=10)  # Refusal still requests kill, not a success acknowledgment.
+    finally:
+        job.close()
+        for proc in (child, root):
+            if proc.poll() is None:
+                proc.kill()
+            proc.wait(timeout=10)
+            proc._handle.Close()
+
+
+@pytest.mark.platforms('windows')
+def test_completion_tracking_retains_a_normally_completed_root():
+    from hermes_cli.local_runtime.processes import spawn_server
+
+    proc, job = spawn_server([sys._base_executable, '-c', 'pass'], completion_barrier=True)
+    try:
+        assert proc.wait(timeout=10) == 0  # capture.collect also polls root completion first.
+        job.terminate_and_wait(timeout=10)
+        assert job._drained
+        assert job._lifetime.stopped.is_set() and not job._lifetime.thread.is_alive()
+        assert not job._lifetime.handles and job._lifetime.port is None
+    finally:
+        job.close()
+        proc.wait(timeout=10)
+        proc._handle.Close()
+
+
+@pytest.mark.parametrize('failure', [None, 'membership', 'capacity'])
+def test_completion_receiver_pins_members_is_bounded_and_joins(failure):
+    """Exercise the real receiver thread against an explicit native-API collaborator."""
+    import queue
+    import threading
+    from types import SimpleNamespace
+    from hermes_cli.local_runtime.processes import _WindowsJob, _LifetimeMembers
+
+    messages = queue.Queue()
+    captured = threading.Event()
+    closed, killed = [], []
+    job = object.__new__(_WindowsJob)
+    job._handle = 99
+    job._lock = threading.Lock()
+
+    def receive(port, message, key, pid, milliseconds):
+        item = messages.get(timeout=2)
+        message._obj.value, key._obj.value, pid._obj.value = item
+        return True
+
+    def post(port, message, key, pid):
+        messages.put((message, key, pid))
+        return True
+
+    def membership(handle, owner, member):
+        member._obj.value = failure != 'membership'
+        captured.set()
+        return True
+
+    job._api = SimpleNamespace(
+        CreateIoCompletionPort=lambda *args: 77,
+        SetInformationJobObject=lambda *args: True,
+        GetQueuedCompletionStatus=receive,
+        PostQueuedCompletionStatus=post,
+        OpenProcess=lambda *args: 2020,
+        IsProcessInJob=membership,
+        TerminateJobObject=lambda *args: killed.append(args) or True,
+        CloseHandle=lambda handle: closed.append(handle) or True)
+    tracker = _LifetimeMembers(job)
+    job._lifetime = tracker
+    if failure == 'capacity':
+        with tracker.guard:
+            tracker.handles.update({pid: pid for pid in range(4096)})
+    messages.put((6, 1, 5000))
+    try:
+        if failure:
+            tracker.thread.join(timeout=2)
+            assert not tracker.thread.is_alive()
+            assert tracker.failed and killed
+        else:
+            assert captured.wait(timeout=2)
+            with tracker.guard:
+                assert tracker.handles == {5000: 2020}
+                assert not tracker.failed
+        job.close()  # stop/join never holds the receiver guard or deadlocks job._lock.
+        assert not tracker.thread.is_alive() and tracker.port is None
+        assert not tracker.handles and job._handle is None
+        assert 77 in closed and 99 in closed
+        if failure != 'capacity':
+            assert 2020 in closed
+    finally:
+        job.close()

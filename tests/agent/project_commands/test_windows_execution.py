@@ -189,3 +189,18 @@ def test_windows_failures_are_fixed_and_never_acknowledge_unknown_cleanup(tmp_pa
         assert not marker.exists()
     if failure == 'drain':
         assert result['_cleanup_confirmed'] is False
+
+
+@pytest.mark.parametrize('command', [
+    'printf completed',
+    'for i in 1 2 3; do /usr/bin/true; done; printf completed',
+])
+def test_windows_normally_completed_commands_keep_success_authority(tmp_path, command):
+    from agent.vault_backends.project_commands.execution import execute
+
+    result = execute(command, tmp_path, {'TOKEN': 'fixture-password'}, 20,
+                     admission=nullcontext, cancelled=lambda: False)
+    assert result['exit_code'] == 0
+    assert result['_cleanup_confirmed'] is True
+    assert result['output_withheld'] is False
+    assert result['stdout'] == 'completed' and result['stderr'] == ''

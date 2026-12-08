@@ -1,5 +1,6 @@
 """Synthetic fixtures test admission only; they never constitute native smoke proof."""
 from dataclasses import replace
+import base64
 import hashlib
 import json
 import os
@@ -323,6 +324,39 @@ def test_known_folder_failure_diagnostic_reports_exit_without_raw_stderr():
     assert smoke.windows_folder_probe_failure(error) == (
         "native Windows known-folder preflight exited with code 7; last phase: before-script"
     )
+
+
+@pytest.mark.platforms("windows")
+def test_windows_known_folder_json_round_trips_without_module_autoload():
+    """Exercise the production serializer on synthetic strings, not native folder proof."""
+    expected = {
+        "home": 'C:\\Users\\"quoted"\\' + "".join(chr(code) for code in range(32)),
+        "localAppData": "C:\\Users\\é漢字😀\\Local\u2028\u2029",
+        "appData": "\\\\server\\share\\O'Brien\\",
+    }
+    fields = "\n".join(
+        f"{key} = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('{base64.b64encode(value.encode('utf-8')).decode('ascii')}'))"
+        for key, value in expected.items()
+    )
+    path = str(Path(smoke.__file__).with_name("smoke-known-folders.ps1")).replace("'", "''")
+    script = f"""
+$ErrorActionPreference = 'Stop'
+$PSModuleAutoLoadingPreference = 'None'
+Remove-Module Microsoft.PowerShell.Utility -ErrorAction SilentlyContinue
+$null = . '{path}'
+ConvertTo-KnownFolderJson @{{
+{fields}
+}}
+"""
+    # Same minimal runtime environment as the real probe; no profile/temp workaround.
+    keep = {"PATH", "SYSTEMROOT", "WINDIR", "COMSPEC", "PATHEXT", "SYSTEMDRIVE"}
+    env = {key: value for key, value in os.environ.items() if key.upper() in keep}
+    result = subprocess.run([
+        *locate_command("powershell.exe").command, "-NoProfile", "-NonInteractive", "-EncodedCommand",
+        base64.b64encode(script.encode("utf-16-le")).decode("ascii"),
+    ], env=env, check=True, capture_output=True, encoding="utf-8-sig", timeout=30)
+    assert json.loads(result.stdout) == expected
+    assert "[known-folders] complete" in result.stderr
 
 
 @pytest.mark.platforms("windows")

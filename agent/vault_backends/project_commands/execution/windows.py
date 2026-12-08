@@ -47,7 +47,7 @@ class WindowsRunner:
             self.process, self.job = processes.spawn_server(
                 [shell, "--noprofile", "--norc", "-c", command], cwd=workdir, env=env,
                 stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                creationflags=subprocess.CREATE_NO_WINDOW, close_fds=True)
+                creationflags=subprocess.CREATE_NO_WINDOW, close_fds=True, completion_barrier=True)
         except processes.ProcessCleanupUnconfirmed:
             raise
         except BaseException:

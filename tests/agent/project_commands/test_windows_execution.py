@@ -4,6 +4,7 @@ from contextlib import nullcontext
 import json
 import os
 from pathlib import Path
+import re
 import shlex
 
 import sys
@@ -311,6 +312,28 @@ def test_windows_barrier_proves_short_and_late_lifetimes_before_return(tmp_path,
         assert triggered.is_set()
 
 
+def _exception_stderr_diagnostic(stderr):
+    categories = {
+        'SyntaxError': 'syntax_error', 'IndentationError': 'indentation_error',
+        'TabError': 'tab_error', 'UnicodeDecodeError': 'unicode_decode_error',
+        'UnicodeEncodeError': 'unicode_encode_error', 'OSError': 'os_error',
+        'FileNotFoundError': 'file_not_found', 'PermissionError': 'permission_error',
+        'ImportError': 'import_error', 'ModuleNotFoundError': 'module_not_found',
+        'ValueError': 'value_error', 'TypeError': 'type_error',
+        'NameError': 'name_error', 'RuntimeError': 'runtime_error',
+    }
+    # Only an unindented, known exception header can contribute diagnostic data.
+    headers = list(re.finditer(
+        r'^(?P<name>' + '|'.join(categories) + r')(?::(?P<message>[^\r\n]*))?\r?$',
+        stderr, re.MULTILINE,
+    ))
+    final = headers[-1] if headers else None
+    return {
+        'stderr_exception': categories[final['name']] if final else ('other' if stderr else 'none'),
+        'stderr_unicodeescape': bool(final and 'unicodeescape' in (final['message'] or '')),
+    }
+
+
 @pytest.mark.parametrize('helper_mode', ['original', 'instrumented'])
 @pytest.mark.parametrize('kind,expected', [('handled', 94), ('breakpoint', 0x80000003)])
 def test_windows_forwards_real_application_exceptions(tmp_path, monkeypatch, kind, expected, helper_mode):
@@ -385,6 +408,7 @@ def test_windows_forwards_real_application_exceptions(tmp_path, monkeypatch, kin
         'schema': 'windows_exception_fixture_v1', 'kind': kind, 'helper_mode': helper_mode,
         'result': {name: result[name] for name in (
             'exit_code', 'timed_out', 'cancelled', 'output_withheld', '_cleanup_confirmed')},
+        **_exception_stderr_diagnostic(result['stderr']),
         'receipt_exists': (tmp_path / 'fault-status').exists(),
         'receipt_status': diagnostic_value('fault-status', {'0', '1', '92', '94', '97', '100', '101', '2147483651'}),
         'forward_first': forwarded.count(True), 'forward_second': forwarded.count(False),
@@ -398,6 +422,52 @@ def test_windows_forwards_real_application_exceptions(tmp_path, monkeypatch, kin
     assert result['exit_code'] == 0 and not result['output_withheld']
     assert int((tmp_path / 'fault-status').read_text()) == expected
     assert forwarded == ([True] if kind == 'handled' else [True, False])
+
+
+@pytest.mark.parametrize('control', ['bash_builtin', 'native_argv'])
+def test_windows_preserves_exception_helper_code_argument(tmp_path, control):
+    from agent.vault_backends.project_commands.execution import execute
+
+    # Match the original helper's quoting stressor without executing the payload.
+    child = tmp_path / 'fault.py'
+    script = ('import subprocess,sys,pathlib; '
+              f'p=subprocess.run([sys.executable,{str(child)!r}]); '
+              'pathlib.Path("fault-status").write_text(str(p.returncode)); '
+              'sys.exit(0 if p.returncode == 94 else 97)')
+    if control == 'bash_builtin':
+        # No native argv serialization: observe only the outer Bash command leg.
+        command = "builtin printf '%s' " + shlex.quote(script) + ' > received-code'
+    else:
+        (tmp_path / 'expected-code').write_bytes(script.encode('utf-8'))
+        (tmp_path / 'argv-probe.py').write_text(
+            'import pathlib,sys\n'
+            'expected = pathlib.Path("expected-code").read_bytes().decode("utf-8")\n'
+            'equal = len(sys.argv) == 2 and sys.argv[1] == expected\n'
+            'print("true" if equal else "false", end="")\n',
+            encoding='utf-8',
+        )
+        command = (shlex.quote(sys.executable.replace('\\', '/'))
+                   + ' argv-probe.py ' + shlex.quote(script))
+    result = execute(command, tmp_path, {}, 20,
+                     admission=nullcontext, cancelled=lambda: False)
+    if control == 'bash_builtin':
+        received = tmp_path / 'received-code'
+        text_equal = received.is_file() and received.read_bytes() == script.encode('utf-8')
+    else:
+        text_equal = result['stdout'] == 'true'
+    print(json.dumps({
+        'schema': 'windows_argument_fixture_v1', 'control': control,
+        'result': {name: result[name] for name in (
+            'exit_code', 'timed_out', 'cancelled', 'output_withheld', '_cleanup_confirmed')},
+        **_exception_stderr_diagnostic(result['stderr']),
+        'text_equal': text_equal,
+    }, sort_keys=True))
+    assert result['_cleanup_confirmed'] is True
+    assert result['exit_code'] == 0
+    assert result['timed_out'] is False
+    assert result['cancelled'] is False
+    assert result['output_withheld'] is False
+    assert text_equal
 
 
 def test_windows_shell_discovery_uses_private_pre_delivery_snapshot(tmp_path, monkeypatch):

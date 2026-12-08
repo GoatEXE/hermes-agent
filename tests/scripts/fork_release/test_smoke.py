@@ -143,6 +143,17 @@ def test_child_environment_isolates_os_paths_and_drops_credentials(tmp_path):
     assert env["SystemRoot"] == "C:\\Windows"
 
 
+@pytest.mark.parametrize("module_key", ["PSModulePath", "PSMODULEPATH", "psmodulepath"])
+def test_child_environment_preserves_powershell_module_discovery(tmp_path, module_key):
+    inherited = {module_key: r"C:\Windows\System32\WindowsPowerShell\v1.0\Modules",
+                 "OPENAI_API_KEY": "never-forward", "BW_SESSION": "never-forward",
+                 "NODE_OPTIONS": "--require=bad"}
+    env = smoke.child_environment(inherited, tmp_path)
+    assert env[module_key] == inherited[module_key]
+    assert not any(key in env for key in ("OPENAI_API_KEY", "BW_SESSION", "NODE_OPTIONS"))
+    assert env["HERMES_HOME"] == str(tmp_path / "hermes-home")
+
+
 def test_nsis_command_has_unquoted_absolute_destination_last():
     command = smoke.nsis_command(r"C:\downloads\Preview Setup.exe", r"C:\smoke root\install")
     assert command == '\"C:\\downloads\\Preview Setup.exe\" /S /D=C:\\smoke root\\install'

@@ -169,7 +169,7 @@ def child_environment(inherited: dict[str, str], work: Path, *,
                       native_folders: NativeFolders | None = None) -> dict[str, str]:
     # Allowlist only the host infrastructure needed to start native children.
     keep = {"PATH", "SYSTEMROOT", "WINDIR", "COMSPEC", "PATHEXT", "SYSTEMDRIVE",
-            "DISPLAY", "LANG", "LC_ALL", "GITHUB_ACTIONS", "RUNNER_ENVIRONMENT"}
+            "PSMODULEPATH", "DISPLAY", "LANG", "LC_ALL", "GITHUB_ACTIONS", "RUNNER_ENVIRONMENT"}
     env = {key: value for key, value in inherited.items() if key.upper() in keep}
     home = work / "os-home"
     env.update(HOME=str(home), USERPROFILE=str(home), CFFIXED_USER_HOME=str(home),

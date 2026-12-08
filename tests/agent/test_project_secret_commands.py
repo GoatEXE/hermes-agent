@@ -148,7 +148,13 @@ def test_windows_cleanup_diagnostics_observes_real_barrier(broker, _observe_nati
     snapshot = _observe_native_cleanup.snapshot()
     assert snapshot['first_failure'] is None
     assert snapshot['observer_failures'] == 0
-    assert snapshot['counts']['WaitForSingleObject:signaled'] >= 1
+    state = snapshot['state']
+    assert state['total'] == state['retained'] == state['continued'] == state['signaled'] >= 1
+    assert state['create_events'] == state['exit_events'] == state['retained']
+    assert state['active'] == 0 and not state['outstanding'] and not state['owner_failed']
+    assert snapshot['counts']['debug_capture:returned'] >= 1
+    assert snapshot['counts']['ContinueDebugEvent:true'] >= state['continued']
+    assert snapshot['counts']['WaitForSingleObject:signaled'] >= state['signaled']
     assert snapshot['counts']['private_context_enter:returned'] == 1
     assert snapshot['counts']['private_context_exit:returned'] == 1
     assert snapshot['state']['returncode_present'] is True

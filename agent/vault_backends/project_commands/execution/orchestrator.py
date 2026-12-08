@@ -8,7 +8,7 @@ import sys
 import tempfile
 
 from agent.vault_backends.project_commands.environment import child_environment, valid_delivery_name
-from agent.vault_backends.project_commands.execution.base import Runner
+from agent.vault_backends.project_commands.execution.base import Runner, SpawnCancelled
 from agent.vault_backends.project_commands.execution.posix import PosixRunner
 from agent.vault_backends.project_commands.execution.windows import WindowsRunner
 from agent.vault_backends.project_commands.redaction import Redactor
@@ -21,12 +21,12 @@ from pm import shell as managed_shell
 _RUNNERS: dict[str, type[Runner]] = {"linux": PosixRunner, "darwin": PosixRunner, "win32": WindowsRunner}
 
 
-def _shell(family: str) -> str:
+def _shell(family: str, *, probe_env: dict[str, str]) -> str:
     if family == "win32":
         # Older Windows Pythons ignore mkdir(0700); never silently inherit a public DACL.
         if sys.version_info < (3, 13):
             raise ValueError("Secure command private directories unavailable.")
-        resolved = managed_shell.bash()
+        resolved = managed_shell.bash(probe_env=probe_env)
     else:
         command = locate_command("/bin/bash").command
         resolved = command[0] if command else None
@@ -63,9 +63,9 @@ def execute(command: str, workdir: Path, deliveries: dict[str, str], timeout: fl
             raise ValueError()
         family = os_family()
         runner = _RUNNERS[family]()
-        shell = _shell(family)
         with _private_directory(result) as private:
             env = child_environment(family, private)
+            shell = _shell(family, probe_env=dict(env))
             env.update(deliveries)
             try:
                 with admission():
@@ -73,12 +73,14 @@ def execute(command: str, workdir: Path, deliveries: dict[str, str], timeout: fl
                         result["cancelled"] = True
                         return result
                     result["_cleanup_confirmed"] = False
-                    runner.spawn(shell, command, workdir, env)
+                    runner.spawn(shell, command, workdir, env, cancelled=cancelled)
                 stdout, stderr = runner.collect(timeout, cancelled, result)
                 assert runner.process is not None
                 result.update(exit_code=runner.process.returncode,
                               stdout=redact.scrub(stdout.decode("utf-8", "replace")),
                               stderr=redact.scrub(stderr.decode("utf-8", "replace")), output_withheld=False)
+            except SpawnCancelled:
+                result["cancelled"] = True
             finally:
                 runner.finish()
                 result["_cleanup_confirmed"] = runner.cleanup_confirmed

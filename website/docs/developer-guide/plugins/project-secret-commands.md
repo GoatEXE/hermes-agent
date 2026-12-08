@@ -38,6 +38,53 @@ Credential injection plus best-effort output filtering is **not hard isolation**
 
 Both methods are listed in `HOST_UNSUPPORTED_CTX_METHODS`: under `plugins.isolation: host` they refuse with a live-local-broker reason. No remote forwarding or silent in-process fallback is allowed.
 
+## Windows lifetime barrier and compatibility
+
+Windows x64 commands run in a no-breakaway, kill-on-close Job Object under a
+run-local debug owner. The same dedicated thread creates the suspended Popen
+root, receives debug events and continues them. CPython retains its ordinary
+DEVNULL/PIPE ownership and explicit stdio inheritance; the supervisor does not
+replace global process creation. Creation, native primary-thread suspension
+verification, assignment and resume acknowledgment remain inside caller-side
+admission. Authority is checked again after creation and before authorizing
+resume; the debug thread never calls the broker's authority callback.
+
+Every CREATE_PROCESS debug event must yield a noninheritable, membership-verified
+process-handle duplicate **before** continuation. The original root Popen handle
+remains separately owned until its actual native exit/returncode. Debug event
+process/thread handles belong to Windows; event image-file handles and retained
+duplicates are explicitly released. Cleanup continues outstanding events while
+terminating the Job and requires every lifetime's EXIT continuation followed by
+WAIT_OBJECT_0, an actual root reap, no outstanding event and final Job accounting
+whose total equals all retained/continued/signaled lifetimes and whose active
+count is zero. Neither an inactive PID snapshot nor a second empty cleanup
+attempt repairs missing history. History is bounded to 4096 lifetimes and the
+strict cleanup budget remains 10 seconds; the command's separate timeout remains
+at most 60 seconds. Missing captures, failed native operations, unobservable
+nested debug chains and count gaps refuse cleanup acknowledgment and withhold
+both streams. The ordinary router/server process spawner is unchanged.
+
+This mechanism is **debugger-sensitive**, not universally debug-transparent.
+It supports same-architecture native x64 Windows processes, not WOW64/mixed
+architecture or ARM64 chains. An already-debugged owner refuses execution.
+A deliberately narrow creation-phase policy consumes only the first first-chance
+initial-thread breakpoint after positively identifying the system ntdll image,
+once per process before DLL initialization. The exact DbgBreakPoint export RVA
+is **not** a documented startup-site guarantee and is not used as one. An
+unrecognized startup exception permanently closes that process's startup gate;
+all subsequent application exceptions, including breakpoints and second-chance
+exceptions, are forwarded to normal Windows handling. A missing/unverifiable
+ntdll image handle has no permissive fallback. Programs relying on their own
+debugger, nested debugger chains, unusual loader behavior or debug detection may
+be unsupported and fail closed; do not bypass refusals with privilege changes,
+global debugger settings or detach operations.
+
+Git Bash discovery occurs inside the private per-run directory with a snapshot
+of the clean child environment **before** credential deliveries are added. It
+never clears or mutates the agent's environment. Pipe capture remains bounded to
+1 MiB in memory, with both streams withheld on incomplete/overflow capture and
+fixed errors instead of raw exception or process-creation diagnostics.
+
 ## Plugin tool wiring
 
 Register optional tools together in one plugin toolset, returning JSON strings from handlers. A passive `check_fn` can probe explicit configuration opt-in only; it must not vary the tool surface with session identity, project, or client platform. Authorization stays in the broker. Do not register a new core tool or override `terminal`.

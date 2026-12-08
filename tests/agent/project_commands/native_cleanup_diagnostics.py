@@ -20,18 +20,20 @@ _PHASES = frozenset({
     'OpenProcess', 'IsProcessInJob', 'WaitForSingleObject', 'CloseHandle',
     'GetQueuedCompletionStatus', 'PostQueuedCompletionStatus', 'TerminateJobObject',
     'QueryInformationJobObject', 'private_context_enter', 'private_context_exit',
+    'WaitForDebugEvent', 'ContinueDebugEvent', 'DuplicateHandle', 'debug_prepare',
+    'debug_capture', 'debug_dispatch', 'debug_sample', 'debug_loop', 'debug_resume', 'debug_stop',
 })
 _COUNTS = frozenset({
     'retained', 'active', 'total', 'listed', 'wait_members', 'leases',
-    'done_leases', 'unsafe_leases',
+    'done_leases', 'unsafe_leases', 'continued', 'signaled', 'create_events', 'exit_events',
 })
 _FLAGS = frozenset({
     'receiver_failed', 'receiver_stopped', 'drained',
-    'cleanup_started', 'returncode_present', 'handle_closed', 'cleanup_confirmed',
+    'cleanup_started', 'returncode_present', 'handle_closed', 'cleanup_confirmed', 'outstanding', 'owner_failed',
 })
 _ERRORS = (subprocess.TimeoutExpired, OSError, RuntimeError, AssertionError,
            ValueError, KeyboardInterrupt, SystemExit)
-_WINERRORS = frozenset({0, 5, 6, 87, 109, 232, 234, 258, 995})
+_WINERRORS = frozenset({0, 5, 6, 87, 109, 121, 232, 234, 258, 995})
 
 
 class Diagnostics:
@@ -109,15 +111,17 @@ class Diagnostics:
         """Observe existing API outcomes, not handles or pointed-to identities."""
         if name not in {'OpenProcess', 'IsProcessInJob', 'WaitForSingleObject', 'CloseHandle',
                         'GetQueuedCompletionStatus', 'PostQueuedCompletionStatus',
-                        'TerminateJobObject', 'QueryInformationJobObject'}:
+                        'TerminateJobObject', 'QueryInformationJobObject', 'WaitForDebugEvent',
+                        'ContinueDebugEvent', 'DuplicateHandle'}:
             name = 'other'
         if name == 'WaitForSingleObject':
             outcome = {0: 'signaled', 258: 'timeout', 0xFFFFFFFF: 'failed'}.get(result, 'other')
-            failed = result != 0
+            failed = result not in (0, 258)
         else:
             outcome = 'true' if result else 'false'
             failed = not result
-            if name == 'GetQueuedCompletionStatus' and not result and error == 258:
+            if ((name == 'GetQueuedCompletionStatus' and error == 258
+                 or name == 'WaitForDebugEvent' and error in (121, 258)) and not result):
                 outcome, failed = 'timeout', False
             if name == 'QueryInformationJobObject':
                 # ERROR_MORE_DATA is a normal process-list resize, not a barrier failure.
@@ -203,7 +207,8 @@ def _native_api(api, diagnostics):
 
     for name in ('OpenProcess', 'IsProcessInJob', 'WaitForSingleObject', 'CloseHandle',
                  'GetQueuedCompletionStatus', 'PostQueuedCompletionStatus',
-                 'TerminateJobObject', 'QueryInformationJobObject'):
+                 'TerminateJobObject', 'QueryInformationJobObject', 'WaitForDebugEvent',
+                 'ContinueDebugEvent', 'DuplicateHandle'):
         real = getattr(api, name)
 
         def observed(*args, _real=real, _name=name):
@@ -228,13 +233,36 @@ def install(monkeypatch, diagnostics):
 
     monkeypatch.setattr(orchestrator, '_private_directory',
                         diagnostics.wrap_context(orchestrator._private_directory))
-    original_init = processes._WindowsJob.__init__
+    from agent.vault_backends.project_commands.execution.windows.supervisor import Supervisor
+    from agent.vault_backends.project_commands.execution.windows.events import Events
 
-    def initialized(job):
-        original_init(job)
-        _native_api(job._api, diagnostics)
+    def prepared(args, kwargs, result):
+        owner = args[0]
+        if owner.k is not None:
+            _native_api(owner.k, diagnostics)
 
-    monkeypatch.setattr(processes._WindowsJob, '__init__', diagnostics.wrap('job_init', initialized))
+    monkeypatch.setattr(Supervisor, 'prepare', diagnostics.wrap('debug_prepare', Supervisor.prepare, after=prepared))
+
+    def owner_state(owner):
+        e = owner.evidence
+        diagnostics.observe({'retained': e.retained, 'active': e.active, 'total': e.total,
+                             'continued': e.continued, 'signaled': e.signaled,
+                             'outstanding': owner.events.outstanding, 'owner_failed': owner.failed,
+                             'create_events': owner.events.counts[3], 'exit_events': owner.events.counts[5]})
+
+    def owner_after(args, kwargs, result):
+        owner_state(args[0])
+
+    def event_after(args, kwargs, result):
+        owner_state(args[0].owner)
+
+    for method, phase in (('capture', 'debug_capture'), ('dispatch', 'debug_dispatch')):
+        monkeypatch.setattr(Events, method, diagnostics.wrap(
+            phase, getattr(Events, method), after=event_after))
+    for method, phase in (('sample', 'debug_sample'), ('loop', 'debug_loop'),
+                          ('resume_root', 'debug_resume'), ('stop_tree', 'debug_stop')):
+        monkeypatch.setattr(Supervisor, method, diagnostics.wrap(
+            phase, getattr(Supervisor, method), after=owner_after))
 
     def job_after(args, kwargs, result):
         _job_state(args[0], diagnostics)
@@ -244,33 +272,12 @@ def install(monkeypatch, diagnostics):
         if result is not None:
             diagnostics.observe({'active': result.ActiveProcesses, 'total': result.TotalProcesses})
 
-    def listed_after(args, kwargs, result):
-        job_after(args, kwargs, result)
-        if result is not None:
-            diagnostics.observe({'listed': len(result)})
-
-    def wait_before(args, kwargs):
-        diagnostics.observe({'wait_members': len(args[1])})
-
     for method, phase, after in (
-        ('track_completion', 'tracking', job_after), ('assign', 'assign', job_after),
-        ('_retain_member', 'retain', job_after), ('_capture_lifetime', 'member_capture', job_after),
-        ('_wait_members', 'member_wait', job_after), ('_accounting', 'accounting', accounting_after),
-        ('_process_ids', 'process_list', listed_after), ('terminate_and_wait', 'job_drain', job_after),
+        ('assign', 'assign', job_after), ('_accounting', 'accounting', accounting_after),
         ('close', 'job_close', job_after),
     ):
-        original = getattr(processes._WindowsJob, method)
         monkeypatch.setattr(processes._WindowsJob, method, diagnostics.wrap(
-            phase, original, before=wait_before if method == '_wait_members' else None, after=after))
-
-    def receiver_after(args, kwargs, result):
-        _job_state(args[0].job, diagnostics)
-        if args[0].failed:
-            diagnostics.failure('receiver')
-
-    for method, phase in (('_receive', 'receiver'), ('stop', 'receiver_stop')):
-        monkeypatch.setattr(processes._LifetimeMembers, method, diagnostics.wrap(
-            phase, getattr(processes._LifetimeMembers, method), after=receiver_after))
+            phase, getattr(processes._WindowsJob, method), after=after))
 
     def runner_before(args, kwargs):
         _runner_state(args[0], diagnostics)

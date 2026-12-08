@@ -92,21 +92,21 @@ def test_windows_clean_environment_private_acl_and_no_framework_value_argv(tmp_p
     import win32api
     import win32security
     from agent.vault_backends.project_commands.execution import execute
-    from hermes_cli.local_runtime import processes
+    from agent.vault_backends.project_commands.execution.windows.supervisor import Supervisor
 
 
     monkeypatch.setenv('PARENT_CREDENTIAL', 'must-not-inherit')
     monkeypatch.setenv('BASH_ENV', str(tmp_path / 'startup'))
     (tmp_path / 'startup').write_text('echo startup-ran')
-    spawn = processes.spawn_server
+    spawn = Supervisor.create_root
     seen = {}
 
-    def checked(command, **kwargs):
-        env = kwargs['env']
+    def checked(owner):
+        env = owner.env
         seen.update(env)
         assert all(name == name.upper() for name in env)
         assert 'PARENT_CREDENTIAL' not in env and 'BASH_ENV' not in env and 'BW_SESSION' not in env
-        assert secret not in repr(command)
+        assert secret not in repr(owner.argv)
         assert all(env[name] == env['HOME'] for name in ('TMPDIR', 'TMP', 'TEMP', 'USERPROFILE', 'APPDATA', 'LOCALAPPDATA'))
         descriptor = win32security.GetFileSecurity(env['HOME'], win32security.DACL_SECURITY_INFORMATION)
         assert descriptor.GetSecurityDescriptorControl()[0] & win32security.SE_DACL_PROTECTED
@@ -122,12 +122,14 @@ def test_windows_clean_environment_private_acl_and_no_framework_value_argv(tmp_p
             ace = dacl.GetAce(index)
             if ace[0][0] == win32security.ACCESS_ALLOWED_ACE_TYPE:
                 assert win32security.ConvertSidToStringSid(ace[2]) in allowed
-        return spawn(command, **kwargs)
+        seen["called"] = True
+        return spawn(owner)
 
-    monkeypatch.setattr(processes, 'spawn_server', checked)
+    monkeypatch.setattr(Supervisor, 'create_root', checked)
     command = 'printf "%s" "$TOKEN"; ' + shlex.quote(sys.executable.replace('\\', '/')) + ' -c ' + shlex.quote(
         "import os,socket; s=socket.socket(); s.close(); print(os.environ['TOKEN'],end=''); print('socket-ok')")
     result = execute(command, tmp_path, {'TOKEN': secret}, 20, admission=nullcontext, cancelled=lambda: False)
+    assert seen['called']
     assert result['exit_code'] == 0 and not result['output_withheld']
     assert result['stdout'].replace('\r\n', '\n') == '[REDACTED][REDACTED]socket-ok\n'
     assert 'startup-ran' not in result['stdout']
@@ -157,9 +159,13 @@ def test_windows_failures_are_fixed_and_never_acknowledge_unknown_cleanup(tmp_pa
 
     raw = 'fixture-exception-password'
     marker = tmp_path / 'executed'
-    original_drain = processes._WindowsJob.terminate_and_wait
+    from agent.vault_backends.project_commands.execution.windows.runner import WindowsRunner
+
+    original_drain = WindowsRunner._stop
+    injected = []
 
     def failed(*args, **kwargs):
+        injected.append(True)
         raise RuntimeError(raw)
 
     def failed_drain(job, **kwargs):
@@ -171,7 +177,7 @@ def test_windows_failures_are_fixed_and_never_acknowledge_unknown_cleanup(tmp_pa
     elif failure == 'resume':
         monkeypatch.setattr(psutil.Process, 'resume', failed)
     elif failure == 'drain':
-        monkeypatch.setattr(processes._WindowsJob, 'terminate_and_wait', failed_drain)
+        monkeypatch.setattr(WindowsRunner, '_stop', failed_drain)
     polls = 0
 
     def cancelled():
@@ -183,6 +189,7 @@ def test_windows_failures_are_fixed_and_never_acknowledge_unknown_cleanup(tmp_pa
 
     result = execute('echo ran > executed; sleep 30', tmp_path, {'TOKEN': raw}, .5,
                      admission=nullcontext, cancelled=cancelled)
+    assert injected
     assert result['output_withheld'] and result['stdout'] == result['stderr'] == ''
     assert raw not in repr(result) + caplog.text
     if failure in {'assign', 'resume'}:
@@ -204,3 +211,181 @@ def test_windows_normally_completed_commands_keep_success_authority(tmp_path, co
     assert result['_cleanup_confirmed'] is True
     assert result['output_withheld'] is False
     assert result['stdout'] == 'completed' and result['stderr'] == ''
+
+@pytest.mark.parametrize('revoke', [False, True])
+def test_windows_rechecks_authority_after_creation_before_resume(tmp_path, monkeypatch, revoke):
+    from contextlib import contextmanager
+    from agent.vault_backends.project_commands.execution import execute
+    from agent.vault_backends.project_commands.execution.windows.supervisor import Supervisor
+
+    active = False
+    created = threading.Event()
+    calls = []
+    create, resume = Supervisor.create_root, Supervisor.resume_root
+
+    @contextmanager
+    def admission():
+        nonlocal active
+        active = True
+        try:
+            yield
+        finally:
+            active = False
+
+    def create_checked(owner):
+        assert active
+        calls.append(('create', threading.get_ident()))
+        create(owner)
+        created.set()
+
+    def resume_checked(owner):
+        assert active
+        calls.append(('resume', threading.get_ident()))
+        return resume(owner)
+
+    monkeypatch.setattr(Supervisor, 'create_root', create_checked)
+    monkeypatch.setattr(Supervisor, 'resume_root', resume_checked)
+    result = execute('echo ran > executed', tmp_path, {'TOKEN': 'fixture-secret'}, 20,
+                     admission=admission, cancelled=lambda: revoke and created.is_set())
+    assert created.is_set()
+    assert [name for name, _ in calls] == (['create'] if revoke else ['create', 'resume'])
+    assert all(tid != threading.get_ident() for _, tid in calls)
+    assert len({tid for _, tid in calls}) == 1
+    assert result['cancelled'] is revoke
+    assert result['_cleanup_confirmed'] is True
+    assert (tmp_path / 'executed').exists() is not revoke
+
+
+@pytest.mark.parametrize('case', ['historical', 'late', 'outstanding', 'missing'])
+def test_windows_barrier_proves_short_and_late_lifetimes_before_return(tmp_path, monkeypatch, case):
+    from agent.vault_backends.project_commands.execution import execute
+    from agent.vault_backends.project_commands.execution.windows.events import Events
+    from agent.vault_backends.project_commands.execution.windows.supervisor import Supervisor
+    from agent.vault_backends.project_commands.execution.windows.evidence import confirmed
+
+    observed = []
+    owner_create, capture = Supervisor.create_root, Events.capture
+    triggered = threading.Event()
+
+    def created(owner):
+        owner_create(owner)
+        observed.append(owner)
+
+    def captured(events, event):
+        owner = events.owner
+        if event.pid != owner.process.pid and case in {'outstanding', 'missing'} and not triggered.is_set():
+            triggered.set()
+            if case == 'missing':
+                owner.close_handle(event.data.create.file)
+                return  # Deliberate missing CREATE capture; total cannot match.
+            capture(events, event)
+            owner.stop_tree()  # Retain first; terminate while CREATE is still outstanding.
+            return
+        capture(events, event)
+
+    monkeypatch.setattr(Supervisor, 'create_root', created)
+    monkeypatch.setattr(Events, 'capture', captured)
+    command = 'for i in 1 2 3 4 5 6; do /usr/bin/true; done; printf completed'
+    if case == 'late':
+        command = tree_command(tmp_path)
+    result = execute(command, tmp_path, {'TOKEN': 'fixture-secret'}, 20, admission=nullcontext,
+                     cancelled=lambda: case == 'late' and (tmp_path / 'ready').exists())
+    assert len(observed) == 1
+    owner = observed[0]
+    assert owner.done.is_set()
+    assert result['_cleanup_confirmed'] is (case != 'missing')
+    assert confirmed(owner.evidence) is (case != 'missing')
+    if case == 'missing':
+        assert triggered.is_set() and result['output_withheld']
+        assert owner.evidence.total > owner.evidence.retained
+        assert owner.evidence.root_reaped
+    else:
+        assert owner.evidence.retained > 1
+        assert all(m.exit_continued and m.signaled for m in owner.events.members.values())
+    if case == 'historical':
+        assert result['exit_code'] == 0 and result['stdout'] == 'completed'
+    if case == 'late':
+        assert result['cancelled'] and owner.evidence.retained >= 3
+        assert_dead(tmp_path)
+    if case == 'outstanding':
+        assert triggered.is_set()
+
+
+@pytest.mark.parametrize('kind,expected', [('handled', 94), ('breakpoint', 0x80000003)])
+def test_windows_forwards_real_application_exceptions(tmp_path, monkeypatch, kind, expected):
+    from agent.vault_backends.project_commands.execution import execute
+    from agent.vault_backends.project_commands.execution.windows.events import Events
+
+    forwarded = []
+    exception = Events.exception
+
+    def observed(events, event):
+        status = exception(events, event)
+        if event.data.exception.record.code == (0xE0424242 if kind == 'handled' else 0x80000003):
+            if status == 0x80010001:
+                forwarded.append(bool(event.data.exception.first))
+        return status
+
+    monkeypatch.setattr(Events, 'exception', observed)
+
+    setup = ('import ctypes as C,sys\nk=C.WinDLL("kernel32")\n'
+             'k.SetErrorMode.argtypes=[C.c_uint32]\nk.SetErrorMode(0x8002)\n')
+    fault = 'k.DebugBreak.argtypes=[]\nk.DebugBreak()\n'
+    if kind == 'handled':
+        fault = ('k.RaiseException.argtypes=[C.c_uint32,C.c_uint32,C.c_uint32,C.c_void_p]\n'
+                 'try:\n k.RaiseException(0xE0424242,1,0,None)\nexcept OSError:\n sys.exit(94)\n')
+    child = tmp_path / 'fault.py'
+    child.write_text(setup + fault + 'sys.exit(92)\n')
+    # Inspect the native child's real DWORD status, not Bash's exit translation.
+    script = ('import subprocess,sys,pathlib; '
+              f'p=subprocess.run([sys.executable,{str(child)!r}]); '
+              'pathlib.Path("fault-status").write_text(str(p.returncode)); '
+              f'sys.exit(0 if p.returncode == {expected} else 97)')
+    command = shlex.quote(sys.executable.replace('\\', '/')) + ' -c ' + shlex.quote(script)
+    result = execute(command, tmp_path, {'TOKEN': 'fixture-secret'}, 20,
+                     admission=nullcontext, cancelled=lambda: False)
+    assert result['_cleanup_confirmed'] is True
+    assert result['exit_code'] == 0 and not result['output_withheld']
+    assert int((tmp_path / 'fault-status').read_text()) == expected
+    assert forwarded == ([True] if kind == 'handled' else [True, False])
+
+
+def test_windows_shell_discovery_uses_private_pre_delivery_snapshot(tmp_path, monkeypatch):
+    from agent.vault_backends.project_commands.execution import execute, orchestrator
+
+    resolve = orchestrator.managed_shell.bash
+    seen = []
+    monkeypatch.setenv('PARENT_CREDENTIAL', 'fixture-parent-only')
+
+    def checked(*, probe_env=None):
+        assert probe_env is not None
+        assert 'TOKEN' not in probe_env and 'PARENT_CREDENTIAL' not in probe_env
+        assert Path(probe_env['HOME']).is_dir()
+        seen.append(probe_env)
+        return resolve(probe_env=probe_env)
+
+    monkeypatch.setattr(orchestrator.managed_shell, 'bash', checked)
+    result = execute('printf safe', tmp_path, {'TOKEN': 'fixture-secret'}, 20,
+                     admission=nullcontext, cancelled=lambda: False)
+    assert result['_cleanup_confirmed'] and result['exit_code'] == 0
+    assert len(seen) == 1 and 'TOKEN' not in seen[0]
+    assert not Path(seen[0]['HOME']).exists()
+
+def test_windows_unidentified_startup_image_never_executes_command(tmp_path, monkeypatch):
+    from agent.vault_backends.project_commands.execution import execute
+    from agent.vault_backends.project_commands.execution.windows.events import Events
+
+    loads = []
+
+    def unavailable_image(events, event):
+        loads.append(True)
+        # Inject absent image identity on actual LOAD events, preserving hFile ownership.
+        events.owner.close_handle(event.data.load.file)
+
+    monkeypatch.setattr(Events, 'load', unavailable_image)
+    result = execute('echo ran > executed', tmp_path, {'TOKEN': 'fixture-secret'}, 20,
+                     admission=nullcontext, cancelled=lambda: False)
+    assert loads
+    assert not (tmp_path / 'executed').exists()
+    assert result['output_withheld'] and result['_cleanup_confirmed'] is False
+    assert result['stdout'] == result['stderr'] == ''

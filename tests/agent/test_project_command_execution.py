@@ -302,10 +302,12 @@ def test_cancelled_admission_never_spawns(tmp_path):
 @pytest.mark.platforms("windows")
 def test_windows_runs_bash_with_secret_environment_inside_admission(tmp_path, monkeypatch, caplog):
     from agent.vault_backends.project_commands import execution
-    from hermes_cli.local_runtime import processes
+    from agent.vault_backends.project_commands.execution.windows.supervisor import Supervisor
 
     active = False
-    spawn = processes.spawn_server
+    spawn = Supervisor.create_root
+    resume = Supervisor.resume_root
+    calls = []
 
     @contextmanager
     def admission():
@@ -316,15 +318,23 @@ def test_windows_runs_bash_with_secret_environment_inside_admission(tmp_path, mo
         finally:
             active = False
 
-    def checked_spawn(command, **kwargs):
+    def checked_spawn(owner):
         assert active
-        assert "fake-password" not in repr(command)
-        return spawn(command, **kwargs)
+        assert "fake-password" not in repr(owner.argv)
+        calls.append("create")
+        return spawn(owner)
 
-    monkeypatch.setattr(processes, "spawn_server", checked_spawn)
+    def checked_resume(owner):
+        assert active
+        calls.append("resume")
+        return resume(owner)
+
+    monkeypatch.setattr(Supervisor, "create_root", checked_spawn)
+    monkeypatch.setattr(Supervisor, "resume_root", checked_resume)
     result = execution.execute('printf "%s" "$TOKEN"; printf "%s" "$TOKEN" >&2',
                                tmp_path, {"TOKEN": "fake-password"}, 10,
                                admission=admission, cancelled=lambda: False)
+    assert calls == ["create", "resume"]
     assert result["exit_code"] == 0 and not result["output_withheld"]
     assert result["stdout"] == result["stderr"] == "[REDACTED]"
     assert result["_cleanup_confirmed"] is True

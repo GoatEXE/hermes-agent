@@ -31,6 +31,7 @@ import shutil
 import string
 import subprocess
 from collections.abc import Mapping
+from functools import partial
 
 from pm import paths
 from pm.lock import Facts
@@ -93,10 +94,11 @@ def windows_bash_candidates(on_path: str | None, env: Mapping[str, str]) -> list
     return list(dict.fromkeys(candidates))
 
 
-def _bash_starts(candidate: str) -> bool:
+def _bash_starts(candidate: str, *, env: Mapping[str, str] | None = None) -> bool:
     """An existing bash.exe can still be broken or be a launcher stub."""
+    run = subprocess.run if env is None else partial(subprocess.run, env=dict(env))
     try:
-        return subprocess.run(
+        return run(
             [candidate, "-c", "exit 0"], stdin=subprocess.DEVNULL,
             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
             timeout=5, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
@@ -132,16 +134,21 @@ def posix_bash_candidates(env: Mapping[str, str]) -> list[str]:
     return list(dict.fromkeys(candidates))
 
 
-def bash() -> str | None:
-    """Resolve the bash binary to use, or None if none is available."""
+def bash(*, probe_env: Mapping[str, str] | None = None) -> str | None:
+    """Resolve bash, optionally replacing only its startup-probe environment.
+
+    Candidate discovery keeps the operator's overrides and current PM scope.
+    An explicit probe environment is snapshotted without changing the parent.
+    """
+    starts = _bash_starts if probe_env is None else partial(_bash_starts, env=dict(probe_env))
     staged = _staged_bash()
-    if staged and _bash_starts(staged):
+    if staged and starts(staged):
         return staged
 
     on_path = shutil.which("bash")
     if os.name == "nt":
         return next((c for c in windows_bash_candidates(on_path, os.environ)
-                     if os.path.isfile(c) and _bash_starts(c)), None)
+                     if os.path.isfile(c) and starts(c)), None)
     if on_path:
         return on_path
     return next((c for c in posix_bash_candidates(os.environ)

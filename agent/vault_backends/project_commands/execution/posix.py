@@ -82,7 +82,8 @@ class PosixRunner:
         self.process: subprocess.Popen | None = None
         self.cleanup_confirmed = True
 
-    def spawn(self, shell: str, command: str, workdir: Path, env: dict[str, str]) -> None:
+    def spawn(self, shell: str, command: str, workdir: Path, env: dict[str, str], *,
+              cancelled: Callable[[], bool] = lambda: False) -> None:
         self.process = subprocess.Popen(
             [shell, "--noprofile", "--norc", "-c", command], cwd=workdir, env=env,
             stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,

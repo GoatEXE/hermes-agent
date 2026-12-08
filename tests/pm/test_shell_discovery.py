@@ -1,7 +1,10 @@
 """The local transport can use Git Bash without a PATH entry."""
 import os
 from pathlib import Path
+import shlex
+import shutil
 import subprocess
+from types import MappingProxyType
 
 import pytest
 
@@ -35,3 +38,92 @@ def test_local_transport_finds_conventional_bash_without_path(monkeypatch, tmp_p
         )
         assert child.returncode == 0, child.stderr
         assert child.stdout == "shell-ready"
+
+
+@pytest.mark.platforms("posix")
+def test_clean_probe_env_blocks_ambient_bash_startup_without_mutating_parent(monkeypatch, tmp_path):
+    from pm import shell
+
+    host_bash = shutil.which("bash")
+    if host_bash is None:
+        pytest.skip("host Bash is required")
+    marker = tmp_path / "startup-marker"
+    startup = tmp_path / "startup.sh"
+    startup.write_text(f"printf startup > {shlex.quote(str(marker))}\n")
+    monkeypatch.setenv("BASH_ENV", str(startup))
+    monkeypatch.setenv("ENV", str(startup))
+    monkeypatch.setenv("PROBE_PARENT_CREDENTIAL", "fixture-only")
+    monkeypatch.setattr(shell, "_staged_bash", lambda: host_bash)
+    parent_env = dict(os.environ)
+
+    # The ordinary discovery path deliberately retains its ambient startup behavior.
+    assert shell.bash() == host_bash
+    assert marker.read_text() == "startup"
+    marker.unlink()
+
+    clean_env = MappingProxyType({"HOME": str(tmp_path), "PATH": os.defpath})
+    assert shell.bash(probe_env=clean_env) == host_bash
+    assert not marker.exists()
+    assert dict(os.environ) == parent_env
+    assert dict(clean_env) == {"HOME": str(tmp_path), "PATH": os.defpath}
+
+
+@pytest.mark.platforms("posix")
+@pytest.mark.parametrize("missing", [False, True])
+def test_real_unusable_probe_is_false_with_clean_env(tmp_path, missing):
+    from pm import shell
+
+    candidate = tmp_path / "not-bash"
+    if not missing:
+        candidate.write_bytes(b"not an executable format\x00")
+        candidate.chmod(0o700)
+    assert shell._bash_starts(str(candidate), env={"HOME": str(tmp_path)}) is False
+
+
+@pytest.mark.platforms("posix")
+@pytest.mark.parametrize("on_path", [None, "/operator/bin/bash"])
+def test_clean_probe_env_does_not_change_posix_candidate_selection(monkeypatch, tmp_path, on_path):
+    from pm import shell
+
+    candidate = tmp_path / "bash"
+    candidate.touch(mode=0o700)
+    monkeypatch.setenv("SHELL", str(candidate))
+    monkeypatch.setattr(shell, "_staged_bash", lambda: None)
+    monkeypatch.setattr(shell.shutil, "which", lambda name: on_path)
+
+    def candidates(env):
+        assert env is os.environ
+        assert env["SHELL"] == str(candidate)
+        return [str(candidate)]
+
+    def unexpected_probe(candidate):
+        pytest.fail("POSIX discovery must not add startup probes")
+
+    monkeypatch.setattr(shell, "posix_bash_candidates", candidates)
+    monkeypatch.setattr(shell, "_bash_starts", unexpected_probe)
+    assert shell.bash(probe_env={"SHELL": "/private/non-bash"}) == (on_path or str(candidate))
+
+
+@pytest.mark.platforms("windows")
+def test_clean_probe_env_keeps_windows_operator_candidates(monkeypatch, tmp_path):
+    from pm import shell
+
+    candidate = tmp_path / "bash.exe"
+    candidate.touch()
+    monkeypatch.setenv("HERMES_GIT_BASH_PATH", str(candidate))
+    monkeypatch.setattr(shell, "_staged_bash", lambda: None)
+    monkeypatch.setattr(shell.shutil, "which", lambda name: None)
+
+    def candidates(on_path, env):
+        assert env is os.environ
+        assert env["HERMES_GIT_BASH_PATH"] == str(candidate)
+        return [str(candidate)]
+
+    def run(argv, **kwargs):
+        assert argv == [str(candidate), "-c", "exit 0"]
+        assert kwargs["env"] == {"PATH": "private-bin"}
+        return subprocess.CompletedProcess(argv, 0)
+
+    monkeypatch.setattr(shell, "windows_bash_candidates", candidates)
+    monkeypatch.setattr(shell.subprocess, "run", run)
+    assert shell.bash(probe_env={"PATH": "private-bin"}) == str(candidate)

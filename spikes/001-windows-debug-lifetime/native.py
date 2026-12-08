@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import ctypes as C
 from dataclasses import dataclass
+import os
 from pathlib import Path
 import subprocess
 import threading
@@ -326,10 +327,25 @@ class Pump:
         if not confirmed(self.evidence):
             self.fail("proof")
 
+    def create_root(self):
+        import _winapi
+        import msvcrt
+
+        # A null HANDLE is not the NUL device: tools such as cat reject invalid
+        # stdout even when no bytes are written. Inherit only this owned device.
+        with open(os.devnull, "r+b", buffering=0) as device:
+            handle = msvcrt.get_osfhandle(device.fileno())
+            os.set_handle_inheritable(handle, True)
+            startup = subprocess.STARTUPINFO(lpAttributeList={"handle_list": [handle]})
+            startup.dwFlags = subprocess.STARTF_USESTDHANDLES
+            startup.hStdInput = startup.hStdOutput = startup.hStdError = handle
+            return _winapi.CreateProcess(
+                self.command[0], subprocess.list2cmdline(self.command), None, None, True,
+                0x1 | 0x4 | 0x400 | 0x08000000, self.environment, str(self.work), startup)
+
     def run(self):
         # Thread creating the debuggee is the ONLY event-pump/continue owner.
         try:
-            import _winapi
             from hermes_cli.local_runtime.processes import _WindowsJob
 
             self.k = api()
@@ -338,13 +354,7 @@ class Pump:
                 return
             self.system_image()
             self.job = _WindowsJob()  # keep KILL_ON_JOB_CLOSE; no IOCP tracker
-            startup = subprocess.STARTUPINFO()
-            startup.dwFlags = subprocess.STARTF_USESTDHANDLES
-            startup.hStdInput = startup.hStdOutput = startup.hStdError = 0
-            self.root, self.primary, self.root_pid, _ = _winapi.CreateProcess(
-                self.command[0], subprocess.list2cmdline(self.command), None, None, False,
-                0x1 | 0x4 | 0x400 | 0x08000000, self.environment, str(self.work),
-                startup)
+            self.root, self.primary, self.root_pid, _ = self.create_root()
             self.job.assign(SimpleNamespace(_handle=self.root, pid=self.root_pid))
             self.assigned = True
             previous = self.k.SuspendThread(self.primary)

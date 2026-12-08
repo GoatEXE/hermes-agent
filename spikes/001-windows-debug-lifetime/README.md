@@ -4,6 +4,11 @@
 
 **Native trial `48102714150` passed root under explicit `fixture-creation`, but
 Bash exited 95 despite passing lifetime proof. The other seven cases did not run.
+The diagnostic rerun `48104954388` resolved both executables and recorded the
+standalone child exiting 23 but the pipeline exiting 1. The harness had supplied
+invalid zero standard handles, not a NUL device. The candidate correction now
+inherits one explicitly allowlisted, owned NUL handle for all three streams;
+native confirmation of this correction is still pending.
 The default exact-export root previously failed at `1527aaa4be2ee94b3dd03e4f9c2f8d551f1bf0d7`.
 No feasibility, race repair,
 Git Bash compatibility, or production-readiness claim is made.** This is a
@@ -183,7 +188,8 @@ The pump never dereferences debug strings, target memory, target image names,
 argv or environment. It does inspect owned LOAD image-file identity internally
 for startup recognition; no native paths, IDs, addresses, strings, raw exceptions,
 child stdout/stderr or environment values are emitted. Child standard handles
-are null, there are no secret/output capture buffers, and child environment is a
+refer to the NUL device through an explicit inheritance allowlist; unrelated
+parent handles are not inherited. There are no secret/output capture buffers, and child environment is a
 fresh narrow OS-key whitelist plus scratch paths (not ambient credential keys).
 Bash resolution reads only normal PM tool discovery after isolation is bound.
 Its startup probe also runs only after replacing this standalone harness's
@@ -200,7 +206,9 @@ Builtin `command -v` probes discard stdout/stderr and add no diagnostic process.
 The reader consumes at most five bytes per file and emits no file contents,
 paths, arguments, environment or child stdout/stderr. Root has no Bash metadata.
 This is observation only: the Bash command, PATH policy, wait predicates and
-exit 23/95 semantics are unchanged. The new diagnostics have not run natively.
+exit 23/95 semantics are unchanged. Native diagnostic run `48104954388` recorded
+statuses 23/1 with both executables resolved; the NUL-device correction remains
+pending native execution.
 
 The custom `exception` case is **handled by ctypes**, not an unhandled native
 exception. CPython v3.14.9 `_ctypes/callproc.c` wraps `ffi_call` in SEH and
@@ -214,9 +222,9 @@ whether a second chance occurs. Neither case has native GREEN evidence yet.
 
 ## Verification performed locally
 
-- Canonical `scripts/run_tests.sh` on this spike: **28 passed** (9 pure
+- Canonical `scripts/run_tests.sh` on this spike: **29 passed** (9 pure
   contract/schema tests, 9 portable exception-decision tests, 4 real CLI refusal
-  tests, 1 real-Bash discovery test, 5 Bash semantics/metadata tests). The new
+  tests, 1 real-Bash discovery test, 6 Bash semantics/metadata tests). The new
   generated-script regression first failed twice on the missing helper (RED),
   then passed on real Bash: synthetic exit 23 produces root 23 and wait statuses
   23/23; synthetic exit 7 produces root 95 and wait statuses 7/7. Both root

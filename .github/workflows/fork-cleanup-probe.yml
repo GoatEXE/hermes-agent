@@ -76,10 +76,16 @@ jobs:
               paths=(
                 tests/agent/test_project_command_execution.py
                 tests/agent/test_project_secret_commands.py
+                tests/agent/test_skill_inline_bash_windows.py
+                tests/agent/test_skill_inline_shell_output.py
                 tests/agent/project_commands
+                tests/terminal_backends/test_local_bash_transport.py
                 tests/hermes_cli/test_local_runtime_processes.py
                 tests/hermes_cli/test_plugin_project_commands.py
                 tests/install/test_windows_native_observer.py
+                tests/pm/test_shell_discovery.py
+                tests/pm/test_shell_candidates.py
+                tests/pm/test_msys_bash_transport.py
                 tests/scripts/fork_release
               )
               flags=(-m 'not live' -q)

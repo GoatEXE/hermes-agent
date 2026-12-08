@@ -16,12 +16,14 @@ from agent.vault_backends.project_commands.execution.windows.abi import DebugEve
 from agent.vault_backends.project_commands.execution.windows.events import Events
 from agent.vault_backends.project_commands.execution.windows.evidence import Evidence, confirmed
 from hermes_cli.local_runtime.processes import _WindowsJob
+from pm.shell import msys_bash_launch
 
 
 class Supervisor:
     def __init__(self, shell: str, command: str, workdir: Path, env: dict[str, str]):
         self.argv = [shell, "--noprofile", "--norc", "-c", command]
-        self.workdir, self.env = workdir, env
+        self.command_line, self.env = msys_bash_launch(self.argv, env)
+        self.workdir = workdir
         self.process = None
         self.job = None
         self.k = None
@@ -57,7 +59,7 @@ class Supervisor:
         # CPython owns original PI hProcess and closes PI hThread. PIPE/DEVNULL
         # remain ordinary Popen stdio, with CPython's explicit inheritance list.
         self.process = subprocess.Popen(
-            self.argv, cwd=self.workdir, env=self.env, close_fds=True,
+            self.command_line, executable=self.argv[0], cwd=self.workdir, env=self.env, close_fds=True,
             stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
             creationflags=0x1 | 0x4 | 0x08000000)  # DEBUG_PROCESS | CREATE_SUSPENDED | NO_WINDOW
         self.job.assign(self.process)

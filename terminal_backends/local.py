@@ -40,6 +40,7 @@ from terminal_backends.environment_session_env import (
     _secret_fd_token, _secret_gen_token, _secret_restore_token, _secret_src_token)
 from terminal_backends.local_secret_handoff import SecretHandoff, profile_secret_names
 from hermes_cli._startup_fast import project_root_str
+from pm.shell import msys_bash_launch
 
 
 _IS_WINDOWS = platform.system() == "Windows"
@@ -1466,6 +1467,11 @@ class LocalEnvironment(BaseEnvironment):
             # command must not take the gateway cgroup (and the messaging control plane)
             # down with it. See #70716.
             scoped_args, scope_unit, run_env = _foreground_scope_argv(args, run_env)
+            if _IS_WINDOWS:
+                # MSYS parses native command lines differently from the Windows CRT.
+                # Windows never has a systemd wrapper; encode only the resolved Bash.
+                scoped_args, run_env = msys_bash_launch(args, run_env)
+            spawn_options: dict = {"executable": bash} if _IS_WINDOWS else {}
             proc = subprocess.Popen(
                 scoped_args, text=True, env=run_env, encoding="utf-8", errors="replace",
                 stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
@@ -1473,7 +1479,8 @@ class LocalEnvironment(BaseEnvironment):
                 # detached-spawn: ok — owned via own_process_groups right below
                 start_new_session=True, cwd=self._spawn_cwd(),
                 pass_fds=tuple(fd for fd in (secret_fd, source_fd, restore_fd) if fd >= 0),
-                creationflags=windows_hide_flags() if _IS_WINDOWS else 0)
+                creationflags=windows_hide_flags() if _IS_WINDOWS else 0,
+                **spawn_options)
         except BaseException:  # a ValueError/KeyboardInterrupt from Popen strands the file too
             if command_file is not None:
                 with contextlib.suppress(OSError):

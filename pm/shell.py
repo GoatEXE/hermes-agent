@@ -30,11 +30,44 @@ import posixpath
 import shutil
 import string
 import subprocess
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from functools import partial
 
 from pm import paths
 from pm.lock import Facts
+
+
+def msys_bash_launch(argv: Sequence[str], env: Mapping[str, str]) -> tuple[str, dict[str, str]]:
+    """Pair a literal MSYS command line with its required startup environment.
+
+    Native Windows callers must pass the string to Popen with an explicit
+    executable=argv[0], never through list2cmdline or shell=True. Git for
+    Windows winsup/cygwin/dcrt0.cc quoted/build_argv/globify treats argv0
+    specially: strip its outer quotes without touching its backslashes.
+    For later arguments, globify collapses ALL quoted backslash pairs, not
+    just those before quotes (unlike the CRT). Quote every word so neither
+    wildcard nor @response-file expansion can reinterpret command text.
+
+    Keep MSYS's usual startup glob mode, paired with this encoder, including
+    for inherited descendant environments. Bash's own expansions are unchanged.
+    Snapshot env and resolve case-insensitive MSYS aliases last-entry-wins,
+    matching mapping overlay order; emit only MSYS, with final glob overriding
+    any inherited noglob while preserving the winning value's other options.
+    """
+    if not argv or not argv[0] or '"' in argv[0]:
+        raise ValueError("MSYS executable unavailable.")
+    if any('\0' in argument for argument in argv):
+        raise ValueError("MSYS command argument unavailable.")
+    words = ['"' + argv[0] + '"']
+    words.extend('"' + argument.replace('\\', '\\\\').replace('"', '\\"') + '"'
+                 for argument in argv[1:])
+    child_env = dict(env)
+    msys_options = ''
+    for key in tuple(child_env):
+        if key.upper() == 'MSYS':
+            msys_options = child_env.pop(key)
+    child_env['MSYS'] = (msys_options + ' glob').strip()
+    return ' '.join(words), child_env
 
 
 def _staged_bash() -> str | None:

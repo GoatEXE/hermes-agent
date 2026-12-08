@@ -40,6 +40,19 @@ Both methods are listed in `HOST_UNSUPPORTED_CTX_METHODS`: under `plugins.isolat
 
 ## Windows lifetime barrier and compatibility
 
+The Windows launch preserves the caller's original Bash `-c` text, including
+quotes, backslashes and newlines; it does not substitute a script file or stdin
+wrapper. The executor pairs MSYS-specific argument serialization with an explicit
+per-run `MSYS=glob` startup option. Every argument after argv0 is double-quoted,
+with all backslashes doubled and embedded double quotes escaped; argv0 retains
+its original backslashes, and Popen selects the executable explicitly. This
+matches Git for Windows' MSYS parser rather than the Windows CRT parser and
+prevents startup wildcard or `@response-file` expansion of command text. The
+option is inherited by descendants and retains normal MSYS startup glob mode;
+Bash's own wildcard and brace expansion remain enabled. The shared Windows
+transport is also used by the stock terminal and inline-skill Bash consumers;
+the parent environment and execution ownership/lifetime machinery remain unchanged.
+
 Windows x64 commands run in a no-breakaway, kill-on-close Job Object under a
 run-local debug owner. The same dedicated thread creates the suspended Popen
 root, receives debug events and continues them. CPython retains its ordinary

@@ -3,12 +3,14 @@ inline ``!`cmd``` shell expansion."""
 
 import json
 import logging
+import os
 import re
 import subprocess
 from pathlib import Path
 
 from agent.compression_marker import elide
 from hermes_cli._subprocess_compat import IS_WINDOWS, windows_hide_flags
+from pm.shell import msys_bash_launch
 
 logger = logging.getLogger(__name__)
 
@@ -48,7 +50,7 @@ def run_inline_shell(command: str, cwd: Path | None, timeout: int) -> str:
     """Run one inline-shell snippet and return its stdout (trimmed; stderr when
     stdout is empty). Failures return an ``[inline-shell ...]`` marker instead
     of raising, so one bad snippet can't wreck the whole skill message."""
-    _popen_kwargs = {"creationflags": windows_hide_flags()} if IS_WINDOWS else {}
+    _popen_kwargs: dict = {"creationflags": windows_hide_flags()} if IS_WINDOWS else {}
     from agent.delegation_context import delegated_child_subprocess_env
     from tools.context import host_feature_refusal
     if refusal := host_feature_refusal("skill_inline_shell", "Inline skill shell"):
@@ -60,15 +62,21 @@ def run_inline_shell(command: str, cwd: Path | None, timeout: int) -> str:
             # launcher. Reuse the terminal's native Git Bash resolution.
             from terminal_backends.local import _find_bash
             bash = _find_bash()
+        argv = [bash, "-c", command]
+        spawn_env = delegated_child_subprocess_env()
+        if IS_WINDOWS:
+            # MSYS parses native command lines differently from the Windows CRT.
+            argv, spawn_env = msys_bash_launch(argv, os.environ.copy() if spawn_env is None else spawn_env)
+            _popen_kwargs["executable"] = bash
         completed = subprocess.run(
-            [bash, "-c", command],
+            argv,
             cwd=str(cwd) if cwd else None,
             capture_output=True,
             text=True, encoding='utf-8', errors='replace',
             timeout=max(1, int(timeout)),
             check=False,
             stdin=subprocess.DEVNULL,
-            env=delegated_child_subprocess_env(),
+            env=spawn_env,
             **_popen_kwargs,
         )
     except subprocess.TimeoutExpired:

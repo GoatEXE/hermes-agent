@@ -68,6 +68,43 @@ def test_clean_probe_env_blocks_ambient_bash_startup_without_mutating_parent(mon
     assert dict(clean_env) == {"HOME": str(tmp_path), "PATH": os.defpath}
 
 
+@pytest.mark.platforms("windows")
+def test_windows_clean_probe_env_blocks_real_git_bash_startup(monkeypatch, tmp_path):
+    from agent.vault_backends.project_commands.environment import clean_environment
+    from pm import shell
+
+    # Resolve a working native shell before introducing the startup control.
+    initial_env = clean_environment(dict(os.environ), "win32", str(tmp_path))
+    host_bash = shell.bash(probe_env=initial_env)
+    if host_bash is None:
+        pytest.skip("a working Git for Windows Bash installation is required")
+
+    monkeypatch.chdir(tmp_path)
+    marker = tmp_path / "startup-marker"
+    startup = tmp_path / "startup.sh"
+    startup.write_text("printf startup > startup-marker\n", encoding="utf-8", newline="\n")
+    # Git Bash accepts drive-qualified forward-slash paths, not Python's backslashes.
+    monkeypatch.setenv("BASH_ENV", startup.as_posix())
+    monkeypatch.setenv("ENV", startup.as_posix())
+    monkeypatch.setenv("PROBE_PARENT_CREDENTIAL", "fixture-only")
+    parent_env = dict(os.environ)
+    clean_env = MappingProxyType(clean_environment(parent_env, "win32", str(tmp_path)))
+    clean_snapshot = dict(clean_env)
+    assert not {"BASH_ENV", "ENV", "PROBE_PARENT_CREDENTIAL"}.intersection(clean_env)
+    assert not marker.exists()
+
+    # This must source the marker: a clean-probe-only check could pass vacuously.
+    assert shell.bash() == host_bash
+    assert marker.read_text(encoding="utf-8") == "startup"
+    marker.unlink()
+    assert bool(dict(os.environ) == parent_env), "ambient probe mutated parent environment"
+
+    assert shell.bash(probe_env=clean_env) == host_bash
+    assert not marker.exists()
+    assert bool(dict(os.environ) == parent_env), "clean probe mutated parent environment"
+    assert dict(clean_env) == clean_snapshot
+
+
 @pytest.mark.platforms("posix")
 @pytest.mark.parametrize("missing", [False, True])
 def test_real_unusable_probe_is_false_with_clean_env(tmp_path, missing):

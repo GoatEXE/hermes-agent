@@ -54,5 +54,7 @@ jobs:
             tests/hermes_cli/test_local_runtime_processes.py \
             tests/hermes_cli/test_plugin_project_commands.py \
             tests/install/test_windows_native_observer.py \
+            tests/pm/test_shell_discovery.py \
+            tests/pm/test_shell_candidates.py \
             tests/scripts/fork_release \
             --file-retries 0 -- -m 'not live' -q

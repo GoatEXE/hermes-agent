@@ -3,6 +3,9 @@ name: Fork unsigned nightly preview
 on:
   push:
     branches: [feat/bitwarden-vault-secrets]
+    paths-ignore:
+      - 'spikes/**'
+      - '.github/workflows/fork-debug-lifetime-probe.yml'
   workflow_dispatch:
 
 permissions:

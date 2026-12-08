@@ -4,6 +4,9 @@ on:
   workflow_dispatch:
   push:
     branches: [feat/bitwarden-vault-secrets]
+    paths-ignore:
+      - 'spikes/**'
+      - '.github/workflows/fork-debug-lifetime-probe.yml'
 
 permissions:
   contents: read

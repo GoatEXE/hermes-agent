@@ -8,7 +8,7 @@ import shlex
 import sys
 import threading
 
-from contract import confirmed
+from contract import STARTUP_POLICIES, case_outcome_matches, confirmed
 
 CASES = ("root", "bash", "deny", "short", "late", "outstanding", "suppressed",
          "exception", "breakpoint")
@@ -28,9 +28,21 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--case", required=True, choices=CASES)
     parser.add_argument("--work", required=True, type=Path)
+    parser.add_argument("--startup-policy", choices=STARTUP_POLICIES, default="exact-export",
+                        help="fixture-creation is experimental and only for these trusted fixtures")
     args = parser.parse_args()
+    try:
+        return run(args)
+    except Exception:  # health: allow BLE001 -- setup failures emit a fixed category, never native exception payloads
+        print(json.dumps({"status": "refused", "category": "harness_setup",
+                          "startup_policy": args.startup_policy}))
+        return 2
+
+
+def run(args):
     if sys.platform != "win32":
-        print(json.dumps({"status": "not_executed", "category": "native_windows_required"}))
+        print(json.dumps({"status": "not_executed", "category": "native_windows_required",
+                          "startup_policy": args.startup_policy}))
         return 2
     work = args.work.resolve()
     # Refuse reuse: stale gates cannot manufacture a passing scenario.
@@ -60,7 +72,8 @@ def main():
     if args.case == "bash":
         shell = discover_bash(environment)
         if shell is None:
-            print(json.dumps({"status": "refused", "category": "git_bash_unavailable"}))
+            print(json.dumps({"status": "refused", "category": "git_bash_unavailable",
+                              "startup_policy": args.startup_policy}))
             return 2
         invocation = " ".join(shlex.quote(value.replace("\\", "/")) for value in command)
         script = (f"set -o pipefail; ({invocation} | cat) & pipeline=$!; "
@@ -69,7 +82,7 @@ def main():
                   "test \"$other_code\" -eq 23 && test \"$pipeline_code\" -eq 23 || exit 95; exit 23")
         command = [shell, "--noprofile", "--norc", "-c", script]
         environment["PATH"] = str(Path(shell).parent) + os.pathsep + environment.get("PATH", "")
-    pump = Pump(args.case, work, command, environment)
+    pump = Pump(args.case, work, command, environment, startup_policy=args.startup_policy)
     # health: allow HX012 -- native creator/pump uses explicit scratch state, never profile lookups
     owner = threading.Thread(target=pump.run, name="spike-debug-owner", daemon=True)
     owner.start()
@@ -81,22 +94,23 @@ def main():
         pump.fail("admission_timeout")
         pump.authorize.set()
     if not pump.done.wait(35):
-        print(json.dumps({"status": "refused", "category": "owner_deadline"}), flush=True)
+        print(json.dumps({"status": "refused", "category": "owner_deadline",
+                          "startup_policy": args.startup_policy}), flush=True)
         # Default KILL_ON_DEBUGGER_EXIT remains enabled. A stranded owner cannot
         # keep the harness, debuggees, or CI alive indefinitely.
         os._exit(2)
     owner.join(timeout=1)
     if owner.is_alive():
         pump.fail("owner_join")
-    expected = {"root": 23, "bash": 23, "deny": 1, "short": 1, "late": 1,
-                "outstanding": 1, "exception": 0xE0424242, "breakpoint": 0x80000003}
     if args.case == "suppressed":
         accepted = (pump.suppressed and pump.historical and pump.root_exit == 1
                     and pump.evidence.total > pump.evidence.retained
                     and pump.root_reaped and not confirmed(pump.evidence)
                     and pump.errors == {"proof"})
     else:
-        accepted = confirmed(pump.evidence) and not pump.errors and pump.root_exit == expected[args.case]
+        accepted = (confirmed(pump.evidence) and not pump.errors
+                    and case_outcome_matches(args.case, pump.root_exit,
+                                             pump.forward_first, pump.forward_second))
         accepted = accepted and pump.suspend_verified and (pump.resumed != (args.case == "deny"))
         if args.case == "deny":
             accepted = accepted and not (work / "ran").exists()
@@ -106,11 +120,11 @@ def main():
             accepted = accepted and pump.late_gate
         if args.case == "outstanding":
             accepted = accepted and pump.pending_cancel
-        if args.case in ("exception", "breakpoint"):
-            accepted = accepted and pump.forward_first >= 1 and pump.forward_second >= 1
+
     print(json.dumps({
         "case": args.case, "status": "expected_rejection" if accepted and args.case == "suppressed"
         else "confirmed" if accepted else "refused", "accepted": accepted,
+        "startup_policy": args.startup_policy,
         "proof": asdict(pump.evidence), "errors": sorted(pump.errors),
         "events": dict(zip(("exception", "thread_create", "process_create", "thread_exit",
                             "process_exit", "image_load", "image_unload", "debug_string", "rip"),
@@ -127,9 +141,4 @@ def main():
 
 
 if __name__ == "__main__":
-    try:
-        result = main()
-    except Exception:  # health: allow BLE001 -- setup failures emit a fixed category, never native exception payloads
-        print(json.dumps({"status": "refused", "category": "harness_setup"}))
-        result = 2
-    raise SystemExit(result)
+    raise SystemExit(main())

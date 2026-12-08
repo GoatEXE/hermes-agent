@@ -51,10 +51,13 @@ jobs:
           mkdir -p "$RUNNER_TEMP/debug-probe-results"
           # Root and real Bash are the feasibility gates; later cases cannot
           # turn a failed startup or altered shell behavior into a success.
+          # This explicit policy is restricted to the synthetic fixture cases;
+          # successful results do not approve a production debugger policy.
           for scenario in root bash deny short late outstanding suppressed exception breakpoint; do
             printf 'Native experiment case=%s\n' "$scenario"
             "$HERMES_PYTHON" spikes/001-windows-debug-lifetime/main.py \
               --case "$scenario" --work "$RUNNER_TEMP/debug-probe-$scenario" \
+              --startup-policy fixture-creation \
               | tee "$RUNNER_TEMP/debug-probe-results/$scenario.json"
           done
       # The harness emits aggregate JSON only. Never retain its scratch homes,

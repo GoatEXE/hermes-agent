@@ -47,7 +47,25 @@ def confirmed(e: Evidence) -> bool:
             and e.active == 0 and not e.outstanding and e.root_reaped and not e.errors)
 
 
-def exception_status(code, first_chance, initial_thread, unused_startup, exact_site):
-    if code == 0x80000003 and first_chance and initial_thread and unused_startup and exact_site:
+def case_outcome_matches(case, root_exit, forward_first, forward_second):
+    expected = {"root": 23, "bash": 23, "deny": 1, "short": 1, "late": 1,
+                "outstanding": 1, "exception": 94, "breakpoint": 0x80000003}
+    # ctypes handles custom SEH as a Python exception, but deliberately lets
+    # EXCEPTION_BREAKPOINT continue searching for an application/native handler.
+    second_chance = {"exception": forward_second == 0, "breakpoint": forward_second >= 1}
+    forwarded = case not in second_chance or forward_first >= 1 and second_chance[case]
+    return root_exit == expected[case] and forwarded
+
+
+StartupPolicy = Literal["exact-export", "fixture-creation"]
+STARTUP_POLICIES: tuple[StartupPolicy, ...] = ("exact-export", "fixture-creation")
+
+
+def exception_status(code, first_chance, initial_thread, unused_startup, exact_site,
+                     startup_policy: StartupPolicy = "exact-export",
+                     trusted_ntdll_identified: bool = False):
+    recognized = (exact_site if startup_policy == "exact-export"
+                  else trusted_ntdll_identified if startup_policy == "fixture-creation" else False)
+    if code == 0x80000003 and first_chance and initial_thread and unused_startup and recognized:
         return 0x10002
     return 0x80010001

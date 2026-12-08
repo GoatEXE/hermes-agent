@@ -58,6 +58,25 @@ def test_empty_and_missing_history_refuse():
     assert not confirmed(replace(complete(), total=4))
 
 
+def test_custom_exception_is_handled_by_ctypes_not_a_second_chance_exit():
+    assert contract.case_outcome_matches("exception", 94, 1, 0)
+    for exit_code, first, second in ((0xE0424242, 1, 1), (94, 0, 0), (94, 1, 1), (92, 1, 0)):
+        assert not contract.case_outcome_matches("exception", exit_code, first, second)
+
+
+def test_explicit_breakpoint_still_requires_native_exit_and_both_chances():
+    assert contract.case_outcome_matches("breakpoint", 0x80000003, 1, 1)
+    for exit_code, first, second in ((94, 1, 0), (0x80000003, 0, 1), (0x80000003, 1, 0)):
+        assert not contract.case_outcome_matches("breakpoint", exit_code, first, second)
+
+
+def test_fixture_creation_accepts_trusted_initial_breakpoint_at_other_site():
+    assert contract.exception_status(
+        0x80000003, True, True, True, False,
+        startup_policy="fixture-creation", trusted_ntdll_identified=True) == 0x10002
+    assert contract.exception_status(0x80000003, True, True, True, False) == 0x80010001
+
+
 def test_exception_status_handles_only_exact_once_startup_site():
     from contract import exception_status
 

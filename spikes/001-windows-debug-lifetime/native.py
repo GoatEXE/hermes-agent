@@ -9,7 +9,7 @@ import threading
 import time
 from types import SimpleNamespace
 
-from contract import Evidence, confirmed, exception_status, first_startup_exception
+from contract import Evidence, StartupPolicy, confirmed, exception_status, first_startup_exception
 
 D = C.c_uint32
 P = C.c_void_p
@@ -75,14 +75,17 @@ class Member:
     handle: int
     tid: int
     startup: bool = False
+    startup_refused: bool = False
     ntdll_base: int = 0
     exit_continued: bool = False
     signaled: bool = False
 
 
 class Pump:
-    def __init__(self, case, work, command, environment):
+    def __init__(self, case, work, command, environment,
+                 startup_policy: StartupPolicy = "exact-export"):
         self.case, self.work, self.command, self.environment = case, work, command, environment
+        self.startup_policy: StartupPolicy = startup_policy
         self.ready, self.authorize, self.done = (threading.Event() for _ in range(3))
         self.members = {}
         self.errors = set()
@@ -134,7 +137,7 @@ class Pump:
             raise RuntimeError
         # Exact local export RVA, rebased only after identifying the debuggee's
         # system ntdll file. No process memory, broad image-range whitelist or
-        # unknown-address fallback. Other OS startup sites REFUSE this spike.
+        # unknown-address fallback for the default exact-export policy.
         self.startup_rva = site - module
 
     def load(self, event):
@@ -196,7 +199,9 @@ class Pump:
         exact_site = (member.ntdll_base != 0
                       and address == member.ntdll_base + self.startup_rva)
         status = exception_status(info.record.code, bool(info.first), event.tid == member.tid,
-                                  not member.startup, exact_site)
+                                  not member.startup and not member.startup_refused,
+                                  exact_site, self.startup_policy,
+                                  member.ntdll_base != 0)
         if status == 0x10002:
             member.startup = True
         else:
@@ -206,6 +211,9 @@ class Pump:
                 else:
                     self.forward_second += 1
             elif not member.startup:
+                if self.startup_policy == "fixture-creation":
+                    # A failed creation-phase gate permanently closes this member's window.
+                    member.startup_refused = True
                 # Unknown startup sites are forwarded, never swallowed.
                 self.first_unknown_startup = first_startup_exception(
                     self.first_unknown_startup, info.record.code, bool(info.first),

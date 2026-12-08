@@ -1,12 +1,19 @@
 # 001 — debug-event lifetime handles + existing Job containment
 
-## Verdict: REFUSED — first native root startup failed; eight cases not executed
+## Verdict: REFUSED — exact-export root failed; fixture-creation native results pending
 
 **The parent's native Windows root case failed at `1527aaa4be2ee94b3dd03e4f9c2f8d551f1bf0d7`.
 No feasibility, race repair,
 Git Bash compatibility, or production-readiness claim is made.** This is a
 throwaway CLI, not a production change. The existing fail-closed IOCP lifetime
 implementation is untouched.
+
+The diagnostic rerun `48099504848` identifies the refusal: trusted system ntdll
+was known, but the first-chance initial-thread breakpoint was at neither the
+exact export nor its next byte. This is an unsupported exact-export oracle,
+not an unidentified-DLL finding. The explicit `fixture-creation` policy below
+is a **trusted synthetic-fixture experiment only**, not generic production
+approval or a repair of the separate production IOCP cleanup failure.
 
 Question: can a dedicated debug creator/event-owner thread retain each process
 object before userspace, then establish native completion after EXIT continuation,
@@ -25,15 +32,22 @@ From the checkout root, PowerShell example (parent supplies `$scratch`):
 
 ```powershell
 $python = '.venv\Scripts\python.exe'
-& $python spikes/001-windows-debug-lifetime/main.py --case root --work "$scratch\debug-root"
+& $python spikes/001-windows-debug-lifetime/main.py --startup-policy fixture-creation --case root --work "$scratch\debug-root"
 if ($LASTEXITCODE -ne 0) { throw 'root startup/admission failed; stop here' }
-& $python spikes/001-windows-debug-lifetime/main.py --case bash --work "$scratch\debug-bash"
+& $python spikes/001-windows-debug-lifetime/main.py --startup-policy fixture-creation --case bash --work "$scratch\debug-bash"
 if ($LASTEXITCODE -ne 0) { throw 'Git Bash case failed; stop here' }
 foreach ($case in @('deny', 'short', 'late', 'outstanding', 'suppressed', 'exception', 'breakpoint')) {
-    & $python spikes/001-windows-debug-lifetime/main.py --case $case --work "$scratch\debug-$case"
+    & $python spikes/001-windows-debug-lifetime/main.py --startup-policy fixture-creation --case $case --work "$scratch\debug-$case"
     if ($LASTEXITCODE -ne 0) { throw 'native case failed; preserve first aggregate result' }
 }
 ```
+
+`--startup-policy` has only two fixed choices: `exact-export` (the unchanged
+default) and `fixture-creation` (explicit opt-in). Every emitted aggregate JSON
+includes the selected fixed `startup_policy` label, including setup/refusal
+results. Omitting the option still uses the exact-export oracle that refused on
+the native runner. There is no arbitrary command-input option: all nine cases
+construct only the fixed fixture/Bash commands above.
 
 Each invocation prints one aggregate JSON result. Harness exit **0** means its
 specified positive proof or negative rejection was observed; **1** means native
@@ -59,7 +73,7 @@ sequence on a fresh Windows x64 VM and retains only the aggregate JSON outputs.
 | `late` | Child-ready gate releases grandchild birth; grandchild-ready gates cancellation | Grandchild actually ran before job kill; root native exit 1; complete lifetime proof |
 | `outstanding` | Same birth gate, but cancel while next descendant CREATE event is still outstanding | Event captured before kill and continued afterward; pump drains EXIT events; root native exit 1 |
 | `suppressed` | Deliberately omit one descendant's handle duplication, while still observing/continuing its events | Nonempty Job lifetime exceeds retained count; root reaped; refusal exactly `proof`, not zero-count success |
-| `exception` | Application raises synthetic unhandled 0xE0424242 | First and second chances forwarded NOT_HANDLED; actual native exit 0xE0424242 |
+| `exception` | Fixture raises synthetic 0xE0424242 through ctypes | First chance forwarded NOT_HANDLED; ctypes converts SEH to a Python exception; fixture handler returns actual root exit 94; no second chance forwarded |
 | `breakpoint` | Application explicitly calls DebugBreak after OS startup | Application breakpoint first and second chances forwarded; actual native exit 0x80000003, not swallowed |
 
 The suppressed-capture case is the required coverage-gap negative control. A
@@ -111,9 +125,10 @@ handle signals. This is not universal descendant-debug coverage.
   retaining the default debugger-death kill policy. This is a fail-closed escape,
   not proof of successful cleanup.
 
-## Exception recognition: deliberately narrow and still a native risk
+## Exception recognition: explicit experimental policy, not production transparency
 
-The only swallowed exception is the once-per-process, first-chance breakpoint on
+With default `exact-export`, the only swallowed exception is the once-per-process,
+first-chance breakpoint on
 that process's original thread at the **exact rebased ntdll!DbgBreakPoint export**.
 The ntdll base is accepted only from a LOAD event whose owned file handle resolves
 to the system ntdll path. The export RVA is resolved locally with GetProcAddress;
@@ -122,13 +137,33 @@ fallback. All later breakpoints and all application exceptions are forwarded wit
 DBG_EXCEPTION_NOT_HANDLED. An unknown pre-startup exception additionally refuses.
 
 **Microsoft does not guarantee this export as every OS version's startup site.**
-A runner with a different loader breakpoint, unavailable LOAD file handle/path,
-or different architecture/image mapping must refuse at root startup. Do not
-“fix” that by swallowing all first breakpoints or broadening to application
-exceptions. Determining a safe supported startup-site contract remains a central
-native feasibility risk. Only same-bitness 64-bit layout is asserted here;
-WOW64, mixed-bitness/ARM64, arbitrary injected modules and alternate OS builds
-are not validated.
+Its Initial Breakpoint documentation places the creation breakpoint after the
+main image/static DLLs load and **before any DLL initialization routines**, not
+at a specified exported PC. The native diagnostic demonstrates the exact-site
+assumption does not hold on this runner.
+
+With explicit `--startup-policy fixture-creation`, the pump instead consumes
+only one first-chance `EXCEPTION_BREAKPOINT` per observed process, on its initial
+thread, while its startup window is still pending and trusted system ntdll
+identity has already been established by the existing LOAD-file check. This
+policy does **not** prove the exception PC belongs to ntdll; trusted identity is
+a gate, not an address-range whitelist. Trust is limited to this harness's
+fixed fixtures and isolated command pipeline. No new queries, access rights,
+guessed RVAs, module-range allowlist or broad DBG_CONTINUE rule are added.
+
+Consumption immediately closes that process's startup window: **all** later
+breakpoints and first-/second-chance exceptions, including DLL-initialization
+exceptions, are forwarded `DBG_EXCEPTION_NOT_HANDLED`. An unsupported earlier
+code, chance, thread or module-identity gate refuses and permanently closes the
+fixture-policy window; a later apparently valid breakpoint cannot rearm it.
+An unobserved process has no startup permission. The default exact-export
+policy and all completion/cancellation gates remain unchanged.
+
+This opt-in is not a generic safe discriminator for arbitrary programs,
+injected code or DLLs. Only same-bitness 64-bit layout is asserted here; WOW64,
+mixed-bitness/ARM64 and alternate OS builds are not validated. Native root/Bash
+and all negative cases must still be executed before judging even the fixture
+event-capture mechanism feasible. No production promotion is authorized.
 
 `first_unknown_startup` in aggregate JSON is null unless an unknown startup
 exception reaches the existing refusal boundary. Otherwise it records the first
@@ -154,17 +189,35 @@ environment with the narrow scratch environment; ambient `BASH_ENV`, `ENV` and
 other execution settings are not inherited by discovery. A real-Bash regression
 demonstrates startup-file execution before sanitization and its absence afterward.
 
+The custom `exception` case is **handled by ctypes**, not an unhandled native
+exception. CPython v3.14.9 `_ctypes/callproc.c` wraps `ffi_call` in SEH and
+converts non-breakpoint SEH to Python exceptions; the fixture's existing
+`except Exception` then returns 94. It requires `forward_first >= 1` and
+`forward_second == 0`. Conversely, ctypes explicitly continues searching for
+`EXCEPTION_BREAKPOINT`, so the `breakpoint` case still requires native exit
+`0x80000003` and both forwarded chance counters at least 1. The pump forwards
+both kinds as NOT_HANDLED; their different application handlers determine
+whether a second chance occurs. Neither case has native GREEN evidence yet.
+
 ## Verification performed locally
 
-- Canonical `scripts/run_tests.sh` on `test_contract.py` and `test_discovery.py`:
-  **7 passed** (6 pure contract/schema tests, 1 real-Bash discovery test). These are
-  pure acceptance/exception-disposition tests, not simulated WinAPI evidence.
-  The first run failed collection because the contract module did not exist;
-  that is missing-implementation evidence, not a native RED reproduction.
-- Existing `.venv/bin/python` is **3.14.9**, not Python 3.11. All six Python files
+- Canonical `scripts/run_tests.sh` on this spike: **23 passed** (9 pure
+  contract/schema tests, 9 portable exception-decision tests, 4 real CLI refusal
+  tests, 1 real-Bash discovery test). Portable event records exercise only
+  `Pump.exception`; they do not call Windows APIs or simulate native lifecycle
+  success. The new TDD slices first failed on the missing policy parameter,
+  then on five actual rearm assertions (DBG_CONTINUE instead of NOT_HANDLED),
+  and on the missing CLI flag/JSON label. All are now green. The original
+  exact-export tests are retained unchanged. The custom-exception outcome test
+  additionally failed its actual exit-94/one-chance assertion against the old
+  extracted outcome predicate before correcting that oracle; the unhandled
+  breakpoint outcome remained green. This is portable expectation validation,
+  not execution of ctypes SEH on Windows.
+- Existing `.venv/bin/python` is **3.14.9**, not Python 3.11. All eight Python files
   parse with `ast.parse(..., feature_version=(3, 11))`; no claim of execution in
   a real 3.11 interpreter.
-- Ruff check and per-new-file no-index diff whitespace checks passed. The actual
+- Ruff check, `scripts/check --base HEAD` (**22 checks, ok**) and diff
+  whitespace checks passed. The actual
   non-Windows CLI subprocess returned exit **2** with fixed `not_executed` JSON.
   Portable fixture subprocesses returned actual exits **23** and **7**, with their
   expected markers; this does not exercise Windows lifecycle behavior.
@@ -174,11 +227,19 @@ demonstrates startup-file execution before sanitization and its absence afterwar
   and signaled (`total=retained=continued=signaled=2`, `active=0`, root reaped).
   Suspension was verified and resume occurred; root native/event exit was 1
   after job kill, not the required 23. Completed handle cleanup is not a passing
-  startup or production-safety proof. The exact failed startup gate is currently
-  unknown: that run predates this first-exception diagnostic.
+  startup or production-safety proof. That run predates the first-exception
+  diagnostic; the later diagnostic below resolves the failing gate.
+- Parent native diagnostic run `48099504848`, downloaded `root.json`: **root
+  REFUSED**, errors `proof` and `startup_exception`. `code_class=breakpoint`,
+  `first_chance=true`, `initial_thread=true`, `trusted_ntdll_identified=true`,
+  `startup_already_seen=false`, `exact_export_site=false`, `site_relation=other`.
+  This rules out missing DLL identity and both exact-export/+1 hypotheses for
+  that exception. After kill, all 2 retained members had EXIT continuation and
+  native signaling; root native/event exit was 1, not 23. This is native RED for
+  the exact-site assumption, **not** native GREEN for the new opt-in policy.
 - **All eight remaining native cases (`bash`, `deny`, `short`, `late`,
   `outstanding`, `suppressed`, `exception`, `breakpoint`): NOT EXECUTED.**
-  This diagnostic patch has not been executed on native Windows locally.
+  The new `fixture-creation` policy has not been executed on native Windows.
 
 ## Primary Microsoft references
 
@@ -194,7 +255,11 @@ demonstrates startup-file execution before sanitization and its absence afterwar
   and [Process functions for debugging](https://learn.microsoft.com/en-us/windows/win32/debug/process-functions-for-debugging):
   suspended primary thread and nested debugging-chain inheritance limits.
 - [Initial Breakpoint](https://learn.microsoft.com/en-us/windows-hardware/drivers/debugger/initial-breakpoint):
-  OS initial breakpoint is separate from application entry; no exported-site guarantee.
+  creation breakpoint follows main image/static DLL load and precedes DLL
+  initialization; no exported-site guarantee.
+- [CPython v3.14.9 `_ctypes/callproc.c`](https://github.com/python/cpython/blob/v3.14.9/Modules/_ctypes/callproc.c):
+  `HandleException`, `_call_function_pointer` and `SetException` distinguish
+  breakpoint CONTINUE_SEARCH from other SEH handled as Python exceptions.
 
 ## Real-build recommendation / remaining work
 

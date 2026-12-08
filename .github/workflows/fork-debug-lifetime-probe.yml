@@ -1,0 +1,69 @@
+name: Fork Windows debug-lifetime experiment
+run-name: Isolated Windows lifetime experiment — ${{ github.sha }}
+
+on:
+  # Register the workflow on this branch without executing on pushes.
+  push:
+    branches: [feat/bitwarden-vault-secrets]
+    paths: [.github/workflows/fork-debug-lifetime-probe.yml]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  experiment:
+    if: github.event_name == 'workflow_dispatch' && github.repository == 'GoatEXE/hermes-agent' && github.ref == 'refs/heads/feat/bitwarden-vault-secrets'
+    runs-on: windows-2025
+    timeout-minutes: 20
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Isolate state before Python or project imports
+        run: |
+          set -euo pipefail
+          test "$RUNNER_ARCH" = X64
+          printf 'HERMES_HOME=%s/debug-probe-home\nHERMES_RUNTIME_DIR=%s/debug-probe-runtime\n' \
+            "$RUNNER_TEMP" "$RUNNER_TEMP" >> "$GITHUB_ENV"
+      - uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: ./.github/actions/setup-pm
+        id: pm
+        with:
+          toolchain: python
+          test-environment: 'true'
+          extras: '["keychain"]'
+      - name: Verify portable acceptance predicates
+        env:
+          HERMES_PYTHON: ${{ steps.pm.outputs.python-path }}
+        run: |
+          set -euo pipefail
+          scripts/run_tests.sh spikes/001-windows-debug-lifetime \
+            --file-retries 0 -q
+      - name: Exercise native cases and stop at the first refusal
+        env:
+          HERMES_PYTHON: ${{ steps.pm.outputs.python-path }}
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/debug-probe-results"
+          # Root and real Bash are the feasibility gates; later cases cannot
+          # turn a failed startup or altered shell behavior into a success.
+          for scenario in root bash deny short late outstanding suppressed exception breakpoint; do
+            printf 'Native experiment case=%s\n' "$scenario"
+            "$HERMES_PYTHON" spikes/001-windows-debug-lifetime/main.py \
+              --case "$scenario" --work "$RUNNER_TEMP/debug-probe-$scenario" \
+              | tee "$RUNNER_TEMP/debug-probe-results/$scenario.json"
+          done
+      # The harness emits aggregate JSON only. Never retain its scratch homes,
+      # synthetic gate files, environment, process data or whole work directory.
+      - name: Retain aggregate experiment results only
+        if: always()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: fork-debug-lifetime-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/debug-probe-results/*.json
+          if-no-files-found: warn
+          retention-days: 14

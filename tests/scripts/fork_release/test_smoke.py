@@ -305,6 +305,26 @@ def test_zip_admission_refuses_escaping_symlink(tmp_path):
     with pytest.raises(ValueError, match="ZIP"):
         smoke.admit_zip(package)
 
+@pytest.mark.parametrize("stderr,phase", [
+    (None, "before-script"),
+    (b"[known-folders] script-started\r\n[known-folders] home\r\n", "home"),
+    ("[known-folders] complete\n", "complete"),
+    ("[known-folders] json\n[known-folders] untrusted-value\ncredential=never-report", "json"),
+])
+def test_known_folder_timeout_diagnostic_reports_only_allowlisted_phase(stderr, phase):
+    error = subprocess.TimeoutExpired(["synthetic-probe"], 30, stderr=stderr)
+    message = smoke.windows_folder_probe_failure(error)
+    assert message == f"native Windows known-folder preflight timed out after 30s; last phase: {phase}"
+    assert "credential" not in message and "untrusted-value" not in message
+
+
+def test_known_folder_failure_diagnostic_reports_exit_without_raw_stderr():
+    error = subprocess.CalledProcessError(7, ["synthetic-probe"], stderr="sensitive diagnostic")
+    assert smoke.windows_folder_probe_failure(error) == (
+        "native Windows known-folder preflight exited with code 7; last phase: before-script"
+    )
+
+
 @pytest.mark.platforms("windows")
 def test_windows_native_known_folders_and_fork_defaults(tmp_path, synthetic_config):
     """Native known-folder/child proof only; never installs or creates a fork profile."""

@@ -132,6 +132,21 @@ def parse_native_folders(raw: dict) -> NativeFolders:
     return NativeFolders(*paths)
 
 
+def windows_folder_probe_failure(error: subprocess.TimeoutExpired | subprocess.CalledProcessError) -> str:
+    # TimeoutExpired.stderr can be bytes even when subprocess.run requests text.
+    stderr = error.stderr or ""
+    if isinstance(stderr, bytes):
+        stderr = stderr.decode("utf-8", errors="replace")
+    phases = {"script-started", "encoding", "home", "local-app-data", "app-data", "json", "complete"}
+    phase = "before-script"
+    for line in stderr.splitlines():
+        if line.startswith("[known-folders] ") and line[16:] in phases:
+            phase = line[16:]
+    detail = (f"timed out after {error.timeout}s" if isinstance(error, subprocess.TimeoutExpired)
+              else f"exited with code {error.returncode}")
+    return f"native Windows known-folder preflight {detail}; last phase: {phase}"
+
+
 def read_windows_folders() -> NativeFolders:
     from hermes_platform.resolver.core import locate_command
     command = locate_command("powershell.exe").command
@@ -139,9 +154,12 @@ def read_windows_folders() -> NativeFolders:
         raise ValueError("native Windows known-folder preflight requires powershell.exe")
     keep = {"PATH", "SYSTEMROOT", "WINDIR", "COMSPEC", "PATHEXT", "SYSTEMDRIVE"}
     env = {key: value for key, value in os.environ.items() if key.upper() in keep}
-    result = subprocess.run([*command, "-NoProfile", "-NonInteractive", "-File",
-                             str(Path(__file__).with_name("smoke-known-folders.ps1"))],
-                            env=env, check=True, capture_output=True, encoding="utf-8-sig", timeout=30)
+    try:
+        result = subprocess.run([*command, "-NoProfile", "-NonInteractive", "-File",
+                                 str(Path(__file__).with_name("smoke-known-folders.ps1"))],
+                                env=env, check=True, capture_output=True, encoding="utf-8-sig", timeout=30)
+    except (subprocess.TimeoutExpired, subprocess.CalledProcessError) as error:
+        raise ValueError(windows_folder_probe_failure(error)) from None
     return parse_native_folders(json.loads(result.stdout))
 
 

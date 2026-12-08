@@ -235,8 +235,69 @@ def test_failed_setup_never_runs_child_and_releases_handles(tmp_path, monkeypatc
             job.close()
 
 
+def _windows_barrier_probe_api():
+    import ctypes
+    from ctypes import wintypes
+
+    api = ctypes.WinDLL("kernel32", use_last_error=True)
+    for name, args, result in (
+        ("OpenProcess", [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD], wintypes.HANDLE),
+        ("CloseHandle", [wintypes.HANDLE], wintypes.BOOL),
+        ("GetProcessTimes", [wintypes.HANDLE] + [ctypes.POINTER(wintypes.FILETIME)] * 4,
+         wintypes.BOOL),
+        ("IsProcessInJob", [wintypes.HANDLE, wintypes.HANDLE, ctypes.POINTER(wintypes.BOOL)],
+         wintypes.BOOL),
+        ("GetExitCodeProcess", [wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD)], wintypes.BOOL),
+        ("WaitForSingleObject", [wintypes.HANDLE, wintypes.DWORD], wintypes.DWORD),
+    ):
+        fn = getattr(api, name)
+        fn.argtypes = args
+        fn.restype = result
+    return api
+
+
+def _windows_process_probe(api, pid, job):
+    import ctypes
+    from ctypes import wintypes
+
+    # Short-lived query handles must not themselves keep PIDs present across _alive().
+    handle = api.OpenProcess(0x100000 | 0x1000, False, pid)  # SYNCHRONIZE | QUERY_LIMITED
+    if not handle:
+        return {"pid": pid, "open_error": ctypes.get_last_error()}
+    try:
+        created, exited, kernel, user = (wintypes.FILETIME() for _ in range(4))
+        times_ok = api.GetProcessTimes(handle, ctypes.byref(created), ctypes.byref(exited),
+                                       ctypes.byref(kernel), ctypes.byref(user))
+        times_error = 0 if times_ok else ctypes.get_last_error()
+        in_job = wintypes.BOOL()
+        membership_ok = api.IsProcessInJob(handle, job._handle, ctypes.byref(in_job))
+        membership_error = 0 if membership_ok else ctypes.get_last_error()
+        exit_code = wintypes.DWORD()
+        exit_ok = api.GetExitCodeProcess(handle, ctypes.byref(exit_code))
+        exit_error = 0 if exit_ok else ctypes.get_last_error()
+        wait_result = api.WaitForSingleObject(handle, 0)
+        return {"pid": pid, "created_ticks": (created.dwHighDateTime << 32) | created.dwLowDateTime,
+                "times_error": times_error, "in_job": bool(in_job.value),
+                "membership_error": membership_error, "exit_code": exit_code.value,
+                "exit_error": exit_error, "wait_result": wait_result,
+                "wait_error": ctypes.get_last_error() if wait_result == 0xFFFFFFFF else 0}
+    finally:
+        assert api.CloseHandle(handle), "probe leaked its process query handle"
+
+
+def _windows_job_probe(job):
+    import ctypes
+    from hermes_cli.local_runtime.processes import _Accounting
+
+    accounting = _Accounting()
+    ok = job._api.QueryInformationJobObject(
+        job._handle, 1, ctypes.byref(accounting), ctypes.sizeof(accounting), None)
+    return {"query_error": 0 if ok else ctypes.get_last_error(),
+            "active": accounting.ActiveProcesses, "total": accounting.TotalProcesses}
+
+
 @pytest.mark.platforms("windows")
-def test_terminate_and_wait_is_a_whole_job_completion_barrier(tmp_path):
+def test_terminate_and_wait_is_a_whole_job_completion_barrier(tmp_path, monkeypatch):
     from hermes_cli.local_runtime.processes import spawn_server
     from tests.waiting import wait_until
 
@@ -248,8 +309,41 @@ def test_terminate_and_wait_is_a_whole_job_completion_barrier(tmp_path):
     try:
         assert wait_until(lambda: (tmp_path / "grandchild.json").exists(), timeout=10)
         identities = [_read(tmp_path / f"{name}.json") for name in ("router", "grandchild")]
+        # Observe psutil's kernel wait separately from its subsequent PID-disappearance
+        # poll. Do not add waits or retain diagnostic process handles across the barrier.
+        from psutil import _pswindows
+
+        api = _windows_barrier_probe_api()
+        probe_pids = [proc.pid] + [identity["pid"] for identity in identities]
+        before = [_windows_process_probe(api, pid, job) for pid in probe_pids]
+        accounting_before = _windows_job_probe(job)
+        kernel_waits = []
+        real_wait = _pswindows.cext.proc_wait
+
+        def observe_kernel_wait(pid, timeout):
+            try:
+                result = real_wait(pid, timeout)
+            except (_pswindows.cext.TimeoutExpired, _pswindows.cext.TimeoutAbandoned) as exc:
+                kernel_waits.append({"pid": pid, "timeout_ms": timeout,
+                                     "outcome": type(exc).__name__})
+                raise
+            kernel_waits.append({"pid": pid, "timeout_ms": timeout, "exit_code": result})
+            return result
+
+        monkeypatch.setattr(_pswindows.cext, "proc_wait", observe_kernel_wait)
         job.terminate_and_wait(timeout=10)
-        assert all(not _alive(identity) for identity in identities)
+        try:
+            assert all(not _alive(identity) for identity in identities)
+        except AssertionError:
+            # All extra post-termination syscalls occur AFTER the unchanged immediate
+            # assertion failed, so diagnostics cannot turn the barrier into an eventual wait.
+            print("[windows-job-barrier-probe]", json.dumps({
+                "psutil_version": psutil.__version__, "receipts": identities,
+                "launcher_pid": proc.pid, "before": before, "kernel_waits": kernel_waits,
+                "accounting_before": accounting_before, "accounting_after": _windows_job_probe(job),
+                "after": [_windows_process_probe(api, pid, job) for pid in probe_pids],
+            }, sort_keys=True))
+            raise
         proc.wait(timeout=5)
         job.terminate_and_wait(timeout=10)
     finally:

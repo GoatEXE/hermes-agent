@@ -209,6 +209,73 @@ describe('actual shared Windows observer diagnostic (synthetic contracts, not na
   const runtime = () => ({ platform: 'win32', arch: 'x64', pid: process.pid, ppid: process.ppid,
     env: { GITHUB_ACTIONS: 'true', RUNNER_ENVIRONMENT: 'github-hosted', pSmOdUlEpAtH: 'private-module-path' } })
 
+  it.each(['hardlink', 'distinct'])('uses physical file identity for the diagnostic own-image oracle: %s', async aliasKind => {
+    // Real filesystem identity, synthetic observer data: not native Windows OS proof.
+    const directory = tempDirectory()
+    const image = path.join(directory, 'runtime-image')
+    const alias = path.join(directory, 'observer-image')
+    fs.writeFileSync(image, 'same bytes are not sufficient')
+    if (aliasKind === 'hardlink') fs.linkSync(image, alias)
+    else fs.copyFileSync(image, alias)
+    expect(fs.realpathSync(image)).not.toBe(fs.realpathSync(alias))
+    const logs = []
+    const probe = smokeDriver.runActualWindowsObserverProbe({
+      descriptor: { scope: 'bundled' }, runtime: { ...runtime(), execPath: image }, log: text => logs.push(text),
+      loadProvider: async () => ({ createNativeWindowsObserver: () => ({ scope: 'bundled' }) }),
+      loadObserver: async () => ({
+        readNativeProcesses: () => [{ pid: process.pid, parentPid: process.ppid }],
+        processStartTime: () => 1700000000,
+        localBackendProcess: () => ({ pid: process.pid, parentPid: process.ppid, ownership: 'child', executable: alias }),
+      }),
+    })
+    if (aliasKind === 'hardlink') {
+      await expect(probe).resolves.toBeUndefined()
+      expect(logs.at(-1)).toBe('fork actual observer: complete (diagnostic only)')
+    } else {
+      await expect(probe).rejects.toThrow('Actual observer probe failed (executable; error)')
+      expect(logs).not.toContain('fork actual observer: complete (diagnostic only)')
+    }
+    expect(logs).toContain('fork actual observer: executable')
+    expect(logs.join('\n')).not.toContain(directory)
+  })
+
+  it.each(['none', 'topology', 'detail', 'listeners', 'listener-detail', 'unknown-category'])(
+    'traces exact shared provider operations and sanitizes their %s outcome without extra queries', async failure => {
+      const operations = []
+      const logs = []
+      let details = 0
+      const read = operation => {
+        operations.push(operation)
+        if (operation === 'detail') details++
+        const fails = operation === failure || (failure === 'listener-detail' && operation === 'detail' && details === 2)
+          || (failure === 'unknown-category' && operation === 'listeners')
+        if (fails) throw Object.assign(new Error('private argv stderr path JSON'), {
+          observerCategory: failure === 'unknown-category' ? 'private-category' : 'unavailable' })
+      }
+      const provider = { scope: 'bundled',
+        topology() { read('topology'); return [{ pid: process.pid, parentPid: process.ppid }] },
+        detail(pid) { read('detail'); return { pid, parentPid: process.ppid, executable: process.execPath, createTime: 1700000000 } },
+        listeners() { read('listeners'); return [process.pid] },
+      }
+      const probe = smokeDriver.runActualWindowsObserverProbe({ descriptor: { scope: 'bundled' },
+        runtime: { ...runtime(), execPath: process.execPath }, log: text => logs.push(text),
+        loadProvider: async () => ({ createNativeWindowsObserver: () => provider }) })
+      const expected = ['topology', 'detail', 'topology', 'listeners', 'detail', 'listeners', 'detail']
+      if (failure === 'none') await expect(probe).resolves.toBeUndefined()
+      else {
+        const stage = failure === 'topology' ? 'process-table' : failure === 'detail' ? 'creation-time' : 'listener'
+        await expect(probe).rejects.toThrow(`Actual observer probe failed (${stage}; ${failure === 'unknown-category' ? 'error' : 'unavailable'})`)
+      }
+      expect(operations).toEqual(expected.slice(0, operations.length))
+      const trace = logs.filter(line => line.startsWith('fork actual observer operation: '))
+      const expectedTrace = operations.flatMap((operation, index) => index === operations.length - 1 && failure !== 'none'
+        ? [`fork actual observer operation: ${operation}/start`]
+        : [`fork actual observer operation: ${operation}/start`, `fork actual observer operation: ${operation}/complete`])
+      expect(trace).toEqual(expectedTrace)
+      if (failure === 'none') expect(operations).toEqual(expected)
+      expect(logs.join('\n')).not.toMatch(/private|argv|stderr|JSON|1700000000/)
+    })
+
   it('calls the shared observer against its real loopback listener using parent ancestry only', async () => {
     const { createConnection } = await import('node:net')
     let port, read = 0, matched = 0, timed = 0
@@ -378,10 +445,10 @@ describe('module path diagnostics (synthetic contracts)', () => {
         env: { GITHUB_ACTIONS: 'true', RUNNER_ENVIRONMENT: 'github-hosted' } }, log: text => logs.push(text),
       loadProvider: async () => ({ createNativeWindowsObserver(input) { expect(input).toBe(descriptor); return provider } }),
       loadObserver: async () => ({
-        readNativeProcesses(input) { expect(input).toBe(provider); checked++; return [{ pid: process.pid, parentPid: process.ppid }] },
-        processStartTime(pid, input) { expect(input).toBe(provider); checked++; return 1700000000 },
+        readNativeProcesses(input) { expect(input).toMatchObject({ scope: 'bundled' }); checked++; return [{ pid: process.pid, parentPid: process.ppid }] },
+        processStartTime(pid, input) { expect(input).toMatchObject({ scope: 'bundled' }); checked++; return 1700000000 },
         localBackendProcess(port, ppid, home, input) {
-          expect(input).toBe(provider); expect(home).toBeUndefined(); checked++
+          expect(input).toMatchObject({ scope: 'bundled' }); expect(home).toBeUndefined(); checked++
           return { pid: process.pid, parentPid: process.ppid, executable: process.execPath, ownership: 'child' }
         }
       }) })

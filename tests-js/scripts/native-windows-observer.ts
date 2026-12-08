@@ -32,8 +32,11 @@ export interface NativeWindowsObserver {
 }
 export type ObserverTransport = (command: string, args: string[], options: SpawnSyncOptionsWithStringEncoding) => SpawnSyncReturns<string>
 
-function failure(category: string): Error {
-  return Object.assign(new Error(`Windows observer: ${category}`), category === 'timeout' ? { code: 'ETIMEDOUT' } : {})
+export type ObserverFailureCategory = 'query' | 'platform' | 'origin' | 'bounds' | 'unavailable' | 'spawn' | 'timeout' | 'protocol'
+
+function failure(category: ObserverFailureCategory): Error & { observerCategory: ObserverFailureCategory } {
+  return Object.assign(new Error(`Windows observer: ${category}`), { observerCategory: category },
+    category === 'timeout' ? { code: 'ETIMEDOUT' } : {})
 }
 
 function observe(descriptor: z.infer<typeof descriptorSchema>, query: object, run: ObserverTransport): unknown {

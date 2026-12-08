@@ -136,6 +136,18 @@ test('fixed provider error categories survive without retaining private response
   expect(() => createNativeWindowsObserver(descriptor(), run).detail(7)).toThrow('Windows observer: unavailable')
 })
 
+test.each(['unavailable', 'private-error'])('exposes only a typed allowlisted provider category: %s', category => {
+  const run: ObserverTransport = () => ({ ...response(JSON.stringify({ ok: false, error: category })), status: 1 })
+
+  try {
+    createNativeWindowsObserver(descriptor(), run).detail(7)
+    throw new Error('expected rejection')
+  } catch (error) {
+    expect(error).toMatchObject({ observerCategory: category === 'unavailable' ? 'unavailable' : 'protocol' })
+    expect(String(error)).not.toContain('private-error')
+  }
+})
+
 test('deduplicates dual-stack ownership without losing competing owners', (): void => {
   const run: ObserverTransport = () => response(JSON.stringify({ ok: true, result: [
     { pid: 7, address: '127.0.0.1', family: 4 }, { pid: 7, address: '::1', family: 6 },

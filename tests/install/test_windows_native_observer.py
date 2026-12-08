@@ -148,10 +148,29 @@ def test_origin_rejects_python_extension_impostor_before_executing_dependency_co
 @pytest.mark.parametrize("address", ["127.0.0.1", "::1"])
 def test_native_windows_listener_process_identity_and_closed_socket(tmp_path, address):
     """Real OS evidence: no psutil mocks, app report, fake PID, or fake ledger."""
+    import ctypes
+    from ctypes import wintypes
     import os
     import shutil
     import socket
     import psutil
+
+    # sys.executable can name a venv redirector, not this process's loaded image.
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel32.GetCurrentProcess.argtypes = []
+    kernel32.GetCurrentProcess.restype = wintypes.HANDLE
+    kernel32.QueryFullProcessImageNameW.argtypes = [
+        wintypes.HANDLE, wintypes.DWORD, wintypes.LPWSTR, ctypes.POINTER(wintypes.DWORD),
+    ]
+    kernel32.QueryFullProcessImageNameW.restype = wintypes.BOOL
+    image = ctypes.create_unicode_buffer(32768)
+    image_size = wintypes.DWORD(len(image))
+    # Flags=0 requests a Win32 path; size is in characters, excluding NUL on success.
+    if not kernel32.QueryFullProcessImageNameW(
+        kernel32.GetCurrentProcess(), 0, image, ctypes.byref(image_size),
+    ):
+        raise ctypes.WinError(ctypes.get_last_error())
+    assert 0 < image_size.value < len(image)
 
     # Use the host constants rather than relying on POSIX's IPv6 numeric value.
     family = socket.AF_INET if address == "127.0.0.1" else socket.AF_INET6
@@ -178,7 +197,7 @@ def test_native_windows_listener_process_identity_and_closed_socket(tmp_path, ad
         assert {row["pid"] for row in owners["result"]} == {os.getpid()}
         own = observe({"op": "detail", "pid": os.getpid()})["result"]
         assert own["parentPid"] == os.getppid()
-        assert Path(own["executable"]).samefile(sys.executable)
+        assert Path(own["executable"]).samefile(image.value)
         assert abs(own["createTime"] - psutil.Process().create_time()) < 0.001
         assert not {"command", "argv", "environment", "cwd"} & own.keys()
         topology = observe({"op": "topology"})["result"]

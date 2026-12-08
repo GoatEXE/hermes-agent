@@ -209,6 +209,34 @@ async function runWindowsObserverProbe() {
   }
 }
 
+function traceActualObserver(observer, log) {
+  const trace = (operation, args) => {
+    log(`fork actual observer operation: ${operation}/start`)
+    const result = observer[operation](...args)
+    log(`fork actual observer operation: ${operation}/complete`)
+    return result
+  }
+  return { scope: observer.scope,
+    topology: () => trace('topology', []),
+    detail: pid => trace('detail', [pid]),
+    listeners: port => trace('listeners', [port]),
+  }
+}
+
+function actualObserverFailureKind(error) {
+  const category = error?.observerCategory
+  if (['query', 'platform', 'origin', 'bounds', 'unavailable', 'spawn', 'timeout', 'protocol'].includes(category)) return category
+  return error?.code === 'ETIMEDOUT' ? 'timeout' : error?.code === 'ENOENT' ? 'spawn' : 'error'
+}
+
+// Diagnostic own-image oracle only; installed identity/origin checks remain unchanged.
+function sameObservedExecutable(left, right) {
+  const first = fs.statSync(left, { bigint: true })
+  const second = fs.statSync(right, { bigint: true })
+  return first.isFile() && second.isFile() && first.dev !== 0n && first.ino !== 0n
+    && second.dev !== 0n && second.ino !== 0n && first.dev === second.dev && first.ino === second.ino
+}
+
 // Diagnostic only: import the consumer's exact library calls, preserving their
 // own command deadlines. This Node listener is a real child of process.ppid;
 // omit hermesHome so neither profile state nor a fabricated ledger is consulted.
@@ -227,7 +255,8 @@ export async function runActualWindowsObserverProbe({ runtime = process, log = c
     stage = 'library'
     log('fork actual observer: library')
     const { readNativeProcesses, localBackendProcess, processStartTime } = await loadObserver()
-    const observer = descriptor === undefined ? undefined : (await loadProvider()).createNativeWindowsObserver(descriptor)
+    const observer = descriptor === undefined ? undefined
+      : traceActualObserver((await loadProvider()).createNativeWindowsObserver(descriptor), log)
     stage = 'listen'
     log('fork actual observer: listen')
     server = makeServer()
@@ -249,11 +278,13 @@ export async function runActualWindowsObserverProbe({ runtime = process, log = c
     if (backend.pid !== runtime.pid || backend.parentPid !== runtime.ppid || backend.ownership !== 'child') {
       throw new Error('Invalid own listener')
     }
-    if (observer && fs.realpathSync(backend.executable) !== fs.realpathSync(runtime.execPath)) {
-      throw new Error('Invalid own executable')
+    if (observer) {
+      stage = 'executable'
+      log('fork actual observer: executable')
+      if (!sameObservedExecutable(backend.executable, runtime.execPath)) throw new Error('Invalid own executable')
     }
   } catch (error) {
-    const kind = error?.code === 'ETIMEDOUT' ? 'timeout' : error?.code === 'ENOENT' ? 'spawn' : 'error'
+    const kind = actualObserverFailureKind(error)
     throw new Error(`Actual observer probe failed (${stage}; ${kind})`)
   } finally {
     if (server?.listening) {

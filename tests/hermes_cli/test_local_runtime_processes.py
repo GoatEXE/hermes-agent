@@ -67,6 +67,8 @@ def _read(path):
 
 
 def _alive(identity):
+    if sys.platform == 'win32':
+        return _windows_alive(identity)
     try:
         proc = psutil.Process(identity['pid'])
         if proc.create_time() != identity['created']:
@@ -80,11 +82,83 @@ def _alive(identity):
         return False
 
 
+def _windows_alive(identity):
+    import ctypes
+    from ctypes import wintypes
+
+    api = _windows_barrier_probe_api()
+    handle = api.OpenProcess(0x100000 | 0x1000, False, identity['pid'])
+    if not handle:
+        error = ctypes.get_last_error()
+        if error == 87:  # ERROR_INVALID_PARAMETER: this PID no longer exists.
+            return False
+        raise ctypes.WinError(error)
+    try:
+        # Query the pinned object itself: psutil can reject a terminated PID even
+        # while this non-inheritable handle retains the same process incarnation.
+        created, exited, kernel, user = (wintypes.FILETIME() for _ in range(4))
+        if not api.GetProcessTimes(handle, ctypes.byref(created), ctypes.byref(exited),
+                                   ctypes.byref(kernel), ctypes.byref(user)):
+            raise ctypes.WinError(ctypes.get_last_error())
+        ticks = (created.dwHighDateTime << 32) | created.dwLowDateTime
+        # Match psutil 7.2.2 arch/windows/init.c::_to_unix_time exactly: subtract
+        # in integer ticks, cast to double, THEN divide (no timestamp tolerance).
+        created_time = float(ticks - 116444736000000000) / 10000000
+        if created_time != identity['created']:
+            return False
+        result = api.WaitForSingleObject(handle, 0)
+        if result == 0:  # WAIT_OBJECT_0: native completion, not PID disappearance.
+            return False
+        if result == 258:  # WAIT_TIMEOUT: still unsignaled at this instant.
+            return True
+        raise AssertionError(f'unknown native process wait outcome: {result}')
+    finally:
+        assert api.CloseHandle(handle), 'liveness oracle leaked its process handle'
+
+
 def _kill(identity):
     if _alive(identity):
         proc = psutil.Process(identity['pid'])
         proc.kill()
         proc.wait(timeout=10)
+
+
+@pytest.mark.platforms("windows")
+def test_alive_uses_native_completion_while_terminated_process_handle_is_retained():
+    from ctypes import wintypes
+    import ctypes
+
+    api = _windows_barrier_probe_api()
+    proc = subprocess.Popen(
+        [sys._base_executable, '-c', 'import threading; threading.Event().wait(90)'],
+        stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    retained = None
+    try:
+        identity = {'pid': proc.pid, 'created': psutil.Process(proc.pid).create_time()}
+        retained = api.OpenProcess(0x100000 | 0x1000, False, proc.pid)
+        assert retained, 'could not retain owned process lifetime'
+        flags = wintypes.DWORD()
+        assert api.GetHandleInformation(retained, ctypes.byref(flags))
+        assert not flags.value & 1, 'retained process handle must not be inheritable'
+        assert _alive(identity)
+        assert not _alive(dict(identity, created=identity['created'] - 1))
+        proc.terminate()
+        proc.wait(timeout=10)  # Fixture readiness, before either zero-time oracle.
+        assert api.WaitForSingleObject(retained, 0) == 0
+        # A retained handle proves kernel completion independently of whether
+        # psutil's PID-disappearance poll has settled; that timing is not a contract.
+        assert not _alive(identity)
+    finally:
+        try:
+            if proc.poll() is None:
+                proc.kill()
+            proc.wait(timeout=10)
+        finally:
+            try:
+                if retained:
+                    assert api.CloseHandle(retained), 'regression leaked its retained process handle'
+            finally:
+                proc._handle.Close()
 
 
 @pytest.mark.platforms("windows")
@@ -304,6 +378,7 @@ def _windows_barrier_probe_api():
     for name, args, result in (
         ("OpenProcess", [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD], wintypes.HANDLE),
         ("CloseHandle", [wintypes.HANDLE], wintypes.BOOL),
+        ("GetHandleInformation", [wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD)], wintypes.BOOL),
         ("GetProcessTimes", [wintypes.HANDLE] + [ctypes.POINTER(wintypes.FILETIME)] * 4,
          wintypes.BOOL),
         ("IsProcessInJob", [wintypes.HANDLE, wintypes.HANDLE, ctypes.POINTER(wintypes.BOOL)],

@@ -1,0 +1,261 @@
+"""Test-owned, payload-free observations of the real Windows cleanup barrier.
+
+No extra native queries, retained handles, cancellation, retries or changed results.
+Only fixed labels, bounded counters and allowlisted primitive state reach reports.
+"""
+
+from collections import Counter
+from functools import wraps
+import json
+import subprocess
+import threading
+
+import pytest
+
+
+_PHASES = frozenset({
+    'job_init', 'tracking', 'assign', 'receiver', 'receiver_stop', 'retain',
+    'member_capture', 'member_wait', 'accounting', 'process_list', 'job_drain',
+    'job_close', 'spawn', 'collect', 'runner_stop', 'runner_finish', 'lease_check',
+    'OpenProcess', 'IsProcessInJob', 'WaitForSingleObject', 'CloseHandle',
+    'GetQueuedCompletionStatus', 'PostQueuedCompletionStatus', 'TerminateJobObject',
+    'QueryInformationJobObject',
+})
+_COUNTS = frozenset({
+    'retained', 'active', 'total', 'listed', 'wait_members', 'leases',
+    'done_leases', 'unsafe_leases',
+})
+_FLAGS = frozenset({
+    'receiver_failed', 'receiver_stopped', 'drained',
+    'cleanup_started', 'returncode_present', 'handle_closed', 'cleanup_confirmed',
+})
+_ERRORS = (subprocess.TimeoutExpired, OSError, RuntimeError, AssertionError,
+           ValueError, KeyboardInterrupt, SystemExit)
+_WINERRORS = frozenset({0, 5, 6, 87, 109, 232, 234, 258, 995})
+
+
+class Diagnostics:
+    def __init__(self):
+        self._lock = threading.Lock()
+        self._state = {}
+        self._counts = Counter()
+        self._first = None
+        self._observer_failures = 0
+
+    def observe(self, state):
+        safe = {key: value for key, value in state.items()
+                if ((key in _COUNTS and type(value) is int and 0 <= value <= 1_000_000)
+                    or (key in _FLAGS and type(value) is bool))}
+        with self._lock:
+            self._state.update(safe)
+
+    def count(self, phase, outcome):
+        phase = phase if phase in _PHASES else 'other'
+        outcome = outcome if outcome in {'entered', 'returned', 'raised', 'signaled',
+                                         'timeout', 'failed', 'other', 'true', 'false'} else 'other'
+        with self._lock:
+            self._counts[f'{phase}:{outcome}'] += 1
+
+    def failure(self, phase, error=None, *, api_outcome=None, winerror=None):
+        phase = phase if phase in _PHASES else 'other'
+        category = next((kind.__name__ for kind in _ERRORS if type(error) is kind), 'other')
+        # This production exception has fixed semantics; never emit its payload.
+        if type(error).__module__ == 'hermes_cli.local_runtime.processes' and type(error).__name__ == 'ProcessCleanupUnconfirmed':
+            category = 'ProcessCleanupUnconfirmed'
+        with self._lock:
+            if self._first is None:
+                self._first = {'phase': phase, 'error': category, 'state': dict(self._state)}
+                if api_outcome is not None:
+                    self._first['api_outcome'] = (api_outcome if api_outcome in {
+                        'signaled', 'timeout', 'failed', 'other', 'true', 'false'} else 'other')
+                if winerror is not None:
+                    self._first['winerror'] = (winerror if type(winerror) is int
+                                               and winerror in _WINERRORS else 'other')
+
+    def _observe(self, observer, *args):
+        if observer is None:
+            return
+        try:
+            observer(*args)
+        except Exception:
+            # An instrumentation bug must not replace an actual return or exception.
+            with self._lock:
+                self._observer_failures += 1
+
+    def wrap(self, phase, real, *, before=None, after=None):
+        @wraps(real)
+        def observed(*args, **kwargs):
+            self.count(phase, 'entered')
+            self._observe(before, args, kwargs)
+            try:
+                result = real(*args, **kwargs)
+            except BaseException as error:
+                self._observe(after, args, kwargs, None)
+                self.count(phase, 'raised')
+                self.failure(phase, error)
+                raise
+            self._observe(after, args, kwargs, result)
+            self.count(phase, 'returned')
+            return result
+        return observed
+
+    def native_result(self, name, result, error):
+        """Observe existing API outcomes, not handles or pointed-to identities."""
+        if name not in {'OpenProcess', 'IsProcessInJob', 'WaitForSingleObject', 'CloseHandle',
+                        'GetQueuedCompletionStatus', 'PostQueuedCompletionStatus',
+                        'TerminateJobObject', 'QueryInformationJobObject'}:
+            name = 'other'
+        if name == 'WaitForSingleObject':
+            outcome = {0: 'signaled', 258: 'timeout', 0xFFFFFFFF: 'failed'}.get(result, 'other')
+            failed = result != 0
+        else:
+            outcome = 'true' if result else 'false'
+            failed = not result
+            if name == 'GetQueuedCompletionStatus' and not result and error == 258:
+                outcome, failed = 'timeout', False
+            if name == 'QueryInformationJobObject':
+                # ERROR_MORE_DATA is a normal process-list resize, not a barrier failure.
+                failed = not result and error != 234
+        self.count(name, outcome)
+        api_failed = (result == 0xFFFFFFFF if name == 'WaitForSingleObject' else not result)
+        if api_failed:
+            category = str(error) if type(error) is int and error in _WINERRORS else 'other'
+            with self._lock:
+                self._counts[f'{name}:winerror:{category}'] += 1
+        if failed:
+            self.failure(name, api_outcome=outcome, winerror=error if api_failed else None)
+
+    def snapshot(self):
+        with self._lock:
+            return {'first_failure': None if self._first is None else {
+                        **self._first, 'state': dict(self._first['state'])},
+                    'state': dict(self._state), 'counts': dict(self._counts),
+                    'observer_failures': self._observer_failures}
+
+    def render(self):
+        return json.dumps(self.snapshot(), sort_keys=True)
+
+
+class FailureReports:
+    def __init__(self):
+        self.entries = {}
+
+    def pytest_sessionfinish(self, session, exitstatus):
+        session.config.pluginmanager.unregister(self)
+
+    @pytest.hookimpl(hookwrapper=True)
+    def pytest_runtest_makereport(self, item, call):
+        outcome = yield
+        report = outcome.get_result()
+        diagnostics = self.entries.get(item.nodeid)
+        if report.failed and diagnostics is not None:
+            report.sections.append(('Native cleanup diagnostics (sanitized)', diagnostics.render()))
+
+
+def _job_state(job, diagnostics):
+    diagnostics.observe({'drained': job._drained, 'cleanup_started': job._cleanup_started})
+    tracker = job._lifetime
+    if tracker is not None:
+        diagnostics.observe({'retained': len(tracker.handles), 'receiver_failed': tracker.failed,
+                             'receiver_stopped': tracker.stopped.is_set()})
+
+
+def _runner_state(runner, diagnostics):
+    diagnostics.observe({'cleanup_confirmed': runner.cleanup_confirmed})
+    if runner.process is not None:
+        diagnostics.observe({'returncode_present': runner.process.returncode is not None,
+                             'handle_closed': runner.process._handle.closed})
+    if runner.job is not None:
+        _job_state(runner.job, diagnostics)
+
+
+def _native_api(api, diagnostics):
+    import ctypes
+
+    for name in ('OpenProcess', 'IsProcessInJob', 'WaitForSingleObject', 'CloseHandle',
+                 'GetQueuedCompletionStatus', 'PostQueuedCompletionStatus',
+                 'TerminateJobObject', 'QueryInformationJobObject'):
+        real = getattr(api, name)
+
+        def observed(*args, _real=real, _name=name):
+            result = _real(*args)
+            error = ctypes.get_last_error()
+            try:
+                diagnostics._observe(diagnostics.native_result, _name, result, error)
+            finally:
+                # The real caller must see the real API's thread-local last error.
+                ctypes.set_last_error(error)
+            return result
+
+        setattr(api, name, observed)
+
+
+def install(monkeypatch, diagnostics):
+    """Call only on native Windows; wrap real collaborators without OS emulation."""
+    from agent.vault_backends.project_commands import leases
+    from agent.vault_backends.project_commands.execution.windows import WindowsRunner
+    from hermes_cli.local_runtime import processes
+
+    original_init = processes._WindowsJob.__init__
+
+    def initialized(job):
+        original_init(job)
+        _native_api(job._api, diagnostics)
+
+    monkeypatch.setattr(processes._WindowsJob, '__init__', diagnostics.wrap('job_init', initialized))
+
+    def job_after(args, kwargs, result):
+        _job_state(args[0], diagnostics)
+
+    def accounting_after(args, kwargs, result):
+        job_after(args, kwargs, result)
+        if result is not None:
+            diagnostics.observe({'active': result.ActiveProcesses, 'total': result.TotalProcesses})
+
+    def listed_after(args, kwargs, result):
+        job_after(args, kwargs, result)
+        if result is not None:
+            diagnostics.observe({'listed': len(result)})
+
+    def wait_before(args, kwargs):
+        diagnostics.observe({'wait_members': len(args[1])})
+
+    for method, phase, after in (
+        ('track_completion', 'tracking', job_after), ('assign', 'assign', job_after),
+        ('_retain_member', 'retain', job_after), ('_capture_lifetime', 'member_capture', job_after),
+        ('_wait_members', 'member_wait', job_after), ('_accounting', 'accounting', accounting_after),
+        ('_process_ids', 'process_list', listed_after), ('terminate_and_wait', 'job_drain', job_after),
+        ('close', 'job_close', job_after),
+    ):
+        original = getattr(processes._WindowsJob, method)
+        monkeypatch.setattr(processes._WindowsJob, method, diagnostics.wrap(
+            phase, original, before=wait_before if method == '_wait_members' else None, after=after))
+
+    def receiver_after(args, kwargs, result):
+        _job_state(args[0].job, diagnostics)
+        if args[0].failed:
+            diagnostics.failure('receiver')
+
+    for method, phase in (('_receive', 'receiver'), ('stop', 'receiver_stop')):
+        monkeypatch.setattr(processes._LifetimeMembers, method, diagnostics.wrap(
+            phase, getattr(processes._LifetimeMembers, method), after=receiver_after))
+
+    def runner_before(args, kwargs):
+        _runner_state(args[0], diagnostics)
+
+    def runner_after(args, kwargs, result):
+        _runner_state(args[0], diagnostics)
+
+    for method, phase in (('spawn', 'spawn'), ('collect', 'collect'),
+                          ('_stop', 'runner_stop'), ('finish', 'runner_finish')):
+        monkeypatch.setattr(WindowsRunner, method, diagnostics.wrap(
+            phase, getattr(WindowsRunner, method), before=runner_before, after=runner_after))
+
+    def leases_before(args, kwargs):
+        entries = args[0]
+        diagnostics.observe({'leases': len(entries),
+                             'done_leases': sum(entry.done.is_set() for entry in entries),
+                             'unsafe_leases': sum(not entry.cleanup_confirmed for entry in entries)})
+
+    monkeypatch.setattr(leases.Registry, '_check_cleanup', staticmethod(diagnostics.wrap(
+        'lease_check', leases.Registry._check_cleanup, before=leases_before)))

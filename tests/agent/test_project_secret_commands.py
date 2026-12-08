@@ -111,6 +111,147 @@ else: print('complete')
             close_stores_under(home)
 
 
+@pytest.fixture(scope='module')
+def _cleanup_failure_reports(request):
+    from tests.agent.project_commands.native_cleanup_diagnostics import FailureReports
+
+    reports = FailureReports()
+    request.config.pluginmanager.register(reports)
+    # Keep the reporter installed through the last item's teardown report.
+    # A fixture finalizer would unregister it before that report is constructed.
+    return reports
+
+
+@pytest.fixture(autouse=True)
+def _observe_native_cleanup(request, monkeypatch, _cleanup_failure_reports):
+    from tests.agent.project_commands.native_cleanup_diagnostics import Diagnostics, install
+
+    selected = request.node.name in {
+        'test_external_authority_changes_are_polled_without_leaking_results[ttl]',
+        'test_windows_broker_revocation_acknowledges_only_after_native_tree_exit[release]',
+        'test_windows_cleanup_diagnostics_observes_real_barrier',
+    }
+    if os_family() == 'win32' and selected:
+        diagnostics = Diagnostics()
+        _cleanup_failure_reports.entries[request.node.nodeid] = diagnostics
+        install(monkeypatch, diagnostics)
+        return diagnostics
+    return None
+
+
+@pytest.mark.platforms('windows')
+def test_windows_cleanup_diagnostics_observes_real_barrier(broker, _observe_native_cleanup):
+    from agent.vault_backends.project_commands import service
+
+    result = service.run_secret_command('trusted', 'printf safe', {'APP_TOKEN': 'bw:item-b'})
+    assert result['success'] is True
+    snapshot = _observe_native_cleanup.snapshot()
+    assert snapshot['first_failure'] is None
+    assert snapshot['observer_failures'] == 0
+    assert snapshot['counts']['WaitForSingleObject:signaled'] >= 1
+    assert snapshot['state']['returncode_present'] is True
+    assert snapshot['state']['handle_closed'] is True
+    assert snapshot['state']['cleanup_confirmed'] is True
+
+
+def test_native_cleanup_diagnostics_preserves_calls_and_first_failure():
+    from tests.agent.project_commands.native_cleanup_diagnostics import Diagnostics
+
+    diagnostics = Diagnostics()
+    value = object()
+    calls = []
+
+    def real(*args, **kwargs):
+        calls.append((args, kwargs))
+        return value
+
+    wrapped = diagnostics.wrap('collect', real)
+    assert wrapped(value, timeout=3) is value
+    assert calls == [((value,), {'timeout': 3})]
+    failure = RuntimeError('private-argv-environment-stderr-canary')
+
+    def failed():
+        raise failure
+
+    with pytest.raises(RuntimeError) as caught:
+        diagnostics.wrap('member_capture', failed)()
+    assert caught.value is failure
+    first = diagnostics.snapshot()['first_failure']
+    with pytest.raises(RuntimeError):
+        diagnostics.wrap('runner_finish', failed)()
+    assert diagnostics.snapshot()['first_failure'] == first
+    assert first['phase'] == 'member_capture'
+    assert 'private-argv-environment-stderr-canary' not in diagnostics.render()
+
+
+def test_native_cleanup_diagnostics_rejects_payloads_and_observer_failures():
+    from tests.agent.project_commands.native_cleanup_diagnostics import Diagnostics
+
+    diagnostics = Diagnostics()
+    diagnostics.observe({'retained': 3, 'receiver_failed': False,
+                         'argv': 'private-canary', 'total': 'private-canary',
+                         'active': True, 'handle_closed': object()})
+    diagnostics.failure('private-canary', type('private-canary', (Exception,), {})('private-canary'))
+    snapshot = diagnostics.snapshot()
+    assert snapshot['state'] == {'retained': 3, 'receiver_failed': False}
+    assert snapshot['first_failure']['phase'] == 'other'
+    assert snapshot['first_failure']['error'] == 'other'
+    assert 'private-canary' not in diagnostics.render()
+    value = object()
+
+    def broken_observer(*args):
+        raise ValueError('private-canary')
+
+    assert diagnostics.wrap('collect', lambda: value, after=broken_observer)() is value
+    assert diagnostics.snapshot()['observer_failures'] == 1
+    assert 'private-canary' not in diagnostics.render()
+
+
+def test_native_cleanup_diagnostics_success_ignores_stale_timeout_error():
+    from tests.agent.project_commands.native_cleanup_diagnostics import Diagnostics
+
+    diagnostics = Diagnostics()
+    diagnostics.native_result('GetQueuedCompletionStatus', True, 258)
+    snapshot = diagnostics.snapshot()
+    assert snapshot['counts'] == {'GetQueuedCompletionStatus:true': 1}
+    assert snapshot['first_failure'] is None
+
+
+def test_native_cleanup_diagnostics_api_categories_and_failure_reports():
+    from tests.agent.project_commands.native_cleanup_diagnostics import Diagnostics, FailureReports
+
+    diagnostics = Diagnostics()
+    diagnostics.native_result('OpenProcess', 918273645, 0)
+    diagnostics.native_result('WaitForSingleObject', 0, 6)
+    diagnostics.native_result('GetQueuedCompletionStatus', 0, 258)
+    diagnostics.native_result('QueryInformationJobObject', 0, 234)
+    assert diagnostics.snapshot()['first_failure'] is None
+    diagnostics.observe({'retained': 2})
+    diagnostics.native_result('WaitForSingleObject', 0xFFFFFFFF, 6)
+    diagnostics.observe({'retained': 0})
+    diagnostics.native_result('CloseHandle', 0, 918273645)
+    snapshot = diagnostics.snapshot()
+    assert snapshot['first_failure']['phase'] == 'WaitForSingleObject'
+    assert snapshot['first_failure']['api_outcome'] == 'failed'
+    assert snapshot['first_failure']['winerror'] == 6
+    assert snapshot['first_failure']['state'] == {'retained': 2}
+    assert snapshot['counts']['WaitForSingleObject:winerror:6'] == 1
+    assert snapshot['counts']['CloseHandle:winerror:other'] == 1
+    assert '918273645' not in diagnostics.render()
+    reports = FailureReports()
+    reports.entries['case'] = diagnostics
+    item = SimpleNamespace(nodeid='case')
+    for failed in (False, True):
+        report = SimpleNamespace(failed=failed, sections=[])
+        hook = reports.pytest_runtest_makereport(item, None)
+        next(hook)
+        with pytest.raises(StopIteration):
+            hook.send(SimpleNamespace(get_result=lambda: report))
+        assert len(report.sections) == int(failed)
+        if failed:
+            assert report.sections == [('Native cleanup diagnostics (sanitized)', diagnostics.render())]
+
+
 @pytest.mark.parametrize('source', ['gui', 'tui'])
 @pytest.mark.parametrize('recorded_only', [False, True])
 def test_remote_native_label_without_client_env_denied_before_raw_fetch(broker, source, recorded_only):

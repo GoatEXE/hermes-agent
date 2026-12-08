@@ -1,0 +1,76 @@
+name: Fork Windows cleanup first-failure probe
+run-name: Cleanup diagnostics only — ${{ github.sha }}
+
+on:
+  # Registration only; the job below is dispatch-only.
+  push:
+    branches: [feat/bitwarden-vault-secrets]
+    paths: [.github/workflows/fork-cleanup-probe.yml]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  cleanup:
+    if: github.event_name == 'workflow_dispatch' && github.repository == 'GoatEXE/hermes-agent' && github.ref == 'refs/heads/feat/bitwarden-vault-secrets'
+    name: Native cleanup (${{ matrix.mode }})
+    runs-on: windows-2025
+    timeout-minutes: 60
+    strategy:
+      # Each mode gets its own fresh VM; one failure must not cancel the controls.
+      fail-fast: false
+      matrix:
+        include:
+          - mode: ttl-alone
+            repetitions: 20
+            selector: test_external_authority_changes_are_polled_without_leaking_results and ttl
+          - mode: release-alone
+            repetitions: 5
+            selector: test_windows_broker_revocation_acknowledges_only_after_native_tree_exit and release
+          - mode: ttl-then-release
+            repetitions: 5
+            selector: (test_external_authority_changes_are_polled_without_leaking_results and ttl) or (test_windows_broker_revocation_acknowledges_only_after_native_tree_exit and release)
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Isolate state before Python or project imports
+        run: |
+          set -euo pipefail
+          printf 'HERMES_HOME=%s/cleanup-probe-home\nHERMES_RUNTIME_DIR=%s/cleanup-probe-runtime\n' \
+            "$RUNNER_TEMP" "$RUNNER_TEMP" >> "$GITHUB_ENV"
+      - uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: ./.github/actions/setup-pm
+        id: pm
+        with:
+          toolchain: python
+          test-environment: 'true'
+          extras: '["keychain"]'
+      - name: Verify diagnostic contracts and real native observer wiring
+        env:
+          HERMES_PYTHON: ${{ steps.pm.outputs.python-path }}
+        run: |
+          set -euo pipefail
+          scripts/run_tests.sh tests/agent/test_project_secret_commands.py \
+            --file-retries 0 -- -k 'native_cleanup_diagnostics or test_windows_cleanup_diagnostics_observes_real_barrier' \
+            -x --tb=short -q
+      - name: Repeat selected cases until first failing subprocess
+        env:
+          HERMES_PYTHON: ${{ steps.pm.outputs.python-path }}
+          SELECTOR: ${{ matrix.selector }}
+          REPETITIONS: ${{ matrix.repetitions }}
+          MODE: ${{ matrix.mode }}
+        run: |
+          set -euo pipefail
+          for ((iteration = 1; iteration <= REPETITIONS; iteration++)); do
+            printf 'Cleanup probe mode=%s iteration=%s/%s\n' "$MODE" "$iteration" "$REPETITIONS"
+            # Fresh file subprocess per repetition; pair uses source collection
+            # order (TTL before release). Stop at the first failing test or teardown,
+            # and never retry that subprocess or continue the repetition loop.
+            scripts/run_tests.sh tests/agent/test_project_secret_commands.py \
+              --file-retries 0 -- -k "$SELECTOR" -x --tb=short -q
+          done

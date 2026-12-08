@@ -1,8 +1,10 @@
 # 001 — debug-event lifetime handles + existing Job containment
 
-## Verdict: REFUSED — exact-export root failed; fixture-creation native results pending
+## Verdict: REFUSED — fixture-creation root passed; Bash semantics failed
 
-**The parent's native Windows root case failed at `1527aaa4be2ee94b3dd03e4f9c2f8d551f1bf0d7`.
+**Native trial `48102714150` passed root under explicit `fixture-creation`, but
+Bash exited 95 despite passing lifetime proof. The other seven cases did not run.
+The default exact-export root previously failed at `1527aaa4be2ee94b3dd03e4f9c2f8d551f1bf0d7`.
 No feasibility, race repair,
 Git Bash compatibility, or production-readiness claim is made.** This is a
 throwaway CLI, not a production change. The existing fail-closed IOCP lifetime
@@ -62,7 +64,7 @@ Parent owns workflow edits, review, CI dispatch, staging, commits and publicatio
 The dispatch-only `.github/workflows/fork-debug-lifetime-probe.yml` runs this
 sequence on a fresh Windows x64 VM and retains only the aggregate JSON outputs.
 
-## Fixed cases (root refused; all remaining native outcomes pending)
+## Fixed cases (fixture-creation root passed; Bash refused; seven not run)
 
 | Case | Experiment | Required observed outcome |
 | --- | --- | --- |
@@ -161,8 +163,8 @@ policy and all completion/cancellation gates remain unchanged.
 
 This opt-in is not a generic safe discriminator for arbitrary programs,
 injected code or DLLs. Only same-bitness 64-bit layout is asserted here; WOW64,
-mixed-bitness/ARM64 and alternate OS builds are not validated. Native root/Bash
-and all negative cases must still be executed before judging even the fixture
+mixed-bitness/ARM64 and alternate OS builds are not validated. Native Bash
+must pass and all negative cases must still be executed before judging even the fixture
 event-capture mechanism feasible. No production promotion is authorized.
 
 `first_unknown_startup` in aggregate JSON is null unless an unknown startup
@@ -189,6 +191,17 @@ environment with the narrow scratch environment; ambient `BASH_ENV`, `ENV` and
 other execution settings are not inherited by discovery. A real-Bash regression
 demonstrates startup-file execution before sanitization and its absence afterward.
 
+For `bash` only, after the owner completes, aggregate `bash_semantics` reports
+`other_wait_status` and `pipeline_wait_status` as integers 0–255, and
+`resolved_cat` / `resolved_python` as booleans. Missing or invalid metadata is
+`unavailable`; it never changes acceptance/refusal. The generated script saves
+each wait's `$?` before builtin `printf` writes a fixed private scratch file.
+Builtin `command -v` probes discard stdout/stderr and add no diagnostic process.
+The reader consumes at most five bytes per file and emits no file contents,
+paths, arguments, environment or child stdout/stderr. Root has no Bash metadata.
+This is observation only: the Bash command, PATH policy, wait predicates and
+exit 23/95 semantics are unchanged. The new diagnostics have not run natively.
+
 The custom `exception` case is **handled by ctypes**, not an unhandled native
 exception. CPython v3.14.9 `_ctypes/callproc.c` wraps `ffi_call` in SEH and
 converts non-breakpoint SEH to Python exceptions; the fixture's existing
@@ -201,9 +214,15 @@ whether a second chance occurs. Neither case has native GREEN evidence yet.
 
 ## Verification performed locally
 
-- Canonical `scripts/run_tests.sh` on this spike: **23 passed** (9 pure
+- Canonical `scripts/run_tests.sh` on this spike: **28 passed** (9 pure
   contract/schema tests, 9 portable exception-decision tests, 4 real CLI refusal
-  tests, 1 real-Bash discovery test). Portable event records exercise only
+  tests, 1 real-Bash discovery test, 5 Bash semantics/metadata tests). The new
+  generated-script regression first failed twice on the missing helper (RED),
+  then passed on real Bash: synthetic exit 23 produces root 23 and wait statuses
+  23/23; synthetic exit 7 produces root 95 and wait statuses 7/7. Both root
+  outcomes are unchanged when diagnostic files cannot be written. Bounded-reader
+  tests reject nonnumeric/oversized/out-of-range data without printing it.
+  Portable event records exercise only
   `Pump.exception`; they do not call Windows APIs or simulate native lifecycle
   success. The new TDD slices first failed on the missing policy parameter,
   then on five actual rearm assertions (DBG_CONTINUE instead of NOT_HANDLED),
@@ -213,7 +232,7 @@ whether a second chance occurs. Neither case has native GREEN evidence yet.
   extracted outcome predicate before correcting that oracle; the unhandled
   breakpoint outcome remained green. This is portable expectation validation,
   not execution of ctypes SEH on Windows.
-- Existing `.venv/bin/python` is **3.14.9**, not Python 3.11. All eight Python files
+- Existing `.venv/bin/python` is **3.14.9**, not Python 3.11. All nine Python files
   parse with `ast.parse(..., feature_version=(3, 11))`; no claim of execution in
   a real 3.11 interpreter.
 - Ruff check, `scripts/check --base HEAD` (**22 checks, ok**) and diff
@@ -237,9 +256,17 @@ whether a second chance occurs. Neither case has native GREEN evidence yet.
   that exception. After kill, all 2 retained members had EXIT continuation and
   native signaling; root native/event exit was 1, not 23. This is native RED for
   the exact-site assumption, **not** native GREEN for the new opt-in policy.
-- **All eight remaining native cases (`bash`, `deny`, `short`, `late`,
-  `outstanding`, `suppressed`, `exception`, `breakpoint`): NOT EXECUTED.**
-  The new `fixture-creation` policy has not been executed on native Windows.
+- Parent native `fixture-creation` trial `48102714150`, downloaded `root.json`
+  and `bash.json`: **root PASSED**, native/event exit 23, 3 CREATE events and
+  `total=retained=continued=signaled=3`. **Bash REFUSED on semantics**, native/event
+  exit 95, 12 CREATE events and `total=retained=continued=signaled=12`. Both had
+  active zero, root reaped, no outstanding event, verified suspension/resume,
+  no errors and no unknown startup exception. Bash therefore passed the strict
+  lifetime proof, not its required shell outcome. Exit 95 means at least one
+  wait did not return 23; those individual statuses were not recorded in this
+  trial. A missing `cat`/PATH issue remains only a hypothesis, not a diagnosis.
+- **Seven native cases (`deny`, `short`, `late`, `outstanding`, `suppressed`,
+  `exception`, `breakpoint`): NOT EXECUTED.** No production feasibility claim.
 
 ## Primary Microsoft references
 
@@ -264,7 +291,7 @@ whether a second chance occurs. Neither case has native GREEN evidence yet.
 ## Real-build recommendation / remaining work
 
 Do not transplant this pump into production based on portable tests. Parent must
-review and execute root/Bash first, preserve first fixed aggregate refusal, then
+review and rerun instrumented Bash first, preserve the fixed aggregate refusal, then
 run deterministic cancellation/negative cases and repetitions on native Windows.
 Popen integration, actual desktop/broker ownership, arbitrary shell workloads,
 Job nesting policies, debugger crashes, malformed native events and native

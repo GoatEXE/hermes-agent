@@ -24,6 +24,52 @@ def discover_bash(environment):
     return bash()
 
 
+def build_bash_script(command, work):
+    def quote(value):
+        return shlex.quote(str(value).replace("\\", "/"))
+
+    invocation = " ".join(quote(value) for value in command)
+    # Builtins only: no diagnostic children or captured stdout/stderr. Wait
+    # statuses are saved before printf can overwrite $?. Files stay private.
+    probes = ""
+    for name, executable in (("cat", "cat"), ("python", command[0])):
+        probes += (f"if command -v {quote(executable)} >/dev/null 2>&1; then "
+                   f"builtin printf '1\\n'; else builtin printf '0\\n'; fi "
+                   f"> {quote(work / ('bash-resolved-' + name))}; ")
+    return (
+        "set -o pipefail; " + probes
+        + f"({invocation} | cat) & pipeline=$!; ({invocation}) & other=$!; "
+        + "wait \"$other\"; other_code=$?; "
+        + f"builtin printf '%s\\n' \"$other_code\" > {quote(work / 'bash-other-status')}; "
+        + "wait \"$pipeline\"; pipeline_code=$?; "
+        + f"builtin printf '%s\\n' \"$pipeline_code\" > {quote(work / 'bash-pipeline-status')}; "
+        + "test \"$other_code\" -eq 23 && test \"$pipeline_code\" -eq 23 || exit 95; exit 23"
+    )
+
+
+def read_bash_diagnostics(work):
+    result = {}
+    for key, filename, boolean in (
+        ("other_wait_status", "bash-other-status", False),
+        ("pipeline_wait_status", "bash-pipeline-status", False),
+        ("resolved_cat", "bash-resolved-cat", True),
+        ("resolved_python", "bash-resolved-python", True),
+    ):
+        result[key] = "unavailable"
+        try:
+            with (work / filename).open("rb") as source:
+                payload = source.read(5)
+        except OSError:
+            continue
+        digits = payload.removesuffix(b"\n")
+        if not 1 <= len(digits) <= 3 or not digits.isdigit():
+            continue
+        value = int(digits)
+        if value <= (1 if boolean else 255):
+            result[key] = bool(value) if boolean else value
+    return result
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--case", required=True, choices=CASES)
@@ -75,11 +121,7 @@ def run(args):
             print(json.dumps({"status": "refused", "category": "git_bash_unavailable",
                               "startup_policy": args.startup_policy}))
             return 2
-        invocation = " ".join(shlex.quote(value.replace("\\", "/")) for value in command)
-        script = (f"set -o pipefail; ({invocation} | cat) & pipeline=$!; "
-                  f"({invocation}) & other=$!; wait \"$other\"; other_code=$?; "
-                  "wait \"$pipeline\"; pipeline_code=$?; "
-                  "test \"$other_code\" -eq 23 && test \"$pipeline_code\" -eq 23 || exit 95; exit 23")
+        script = build_bash_script(command, work)
         command = [shell, "--noprofile", "--norc", "-c", script]
         environment["PATH"] = str(Path(shell).parent) + os.pathsep + environment.get("PATH", "")
     pump = Pump(args.case, work, command, environment, startup_policy=args.startup_policy)
@@ -122,6 +164,8 @@ def run(args):
             accepted = accepted and pump.pending_cancel
 
     print(json.dumps({
+        **({"bash_semantics": read_bash_diagnostics(work)}
+           if args.case == "bash" and not owner.is_alive() else {}),
         "case": args.case, "status": "expected_rejection" if accepted and args.case == "suppressed"
         else "confirmed" if accepted else "refused", "accepted": accepted,
         "startup_policy": args.startup_policy,

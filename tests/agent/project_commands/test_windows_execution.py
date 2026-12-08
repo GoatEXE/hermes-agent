@@ -311,8 +311,9 @@ def test_windows_barrier_proves_short_and_late_lifetimes_before_return(tmp_path,
         assert triggered.is_set()
 
 
+@pytest.mark.parametrize('helper_mode', ['original', 'instrumented'])
 @pytest.mark.parametrize('kind,expected', [('handled', 94), ('breakpoint', 0x80000003)])
-def test_windows_forwards_real_application_exceptions(tmp_path, monkeypatch, kind, expected):
+def test_windows_forwards_real_application_exceptions(tmp_path, monkeypatch, kind, expected, helper_mode):
     from agent.vault_backends.project_commands.execution import execute
     from agent.vault_backends.project_commands.execution.windows.events import Events
 
@@ -341,9 +342,58 @@ def test_windows_forwards_real_application_exceptions(tmp_path, monkeypatch, kin
               f'p=subprocess.run([sys.executable,{str(child)!r}]); '
               'pathlib.Path("fault-status").write_text(str(p.returncode)); '
               f'sys.exit(0 if p.returncode == {expected} else 97)')
+    if helper_mode == 'instrumented':
+        # Pre-spawn I/O can perturb the failure; this arm diagnoses, not replaces, the control.
+        script = (
+            'def breadcrumb(name, value):\n'
+            ' try:\n'
+            '  with open(name, "w", encoding="ascii") as stream: stream.write(value)\n'
+            ' except OSError:\n'
+            '  return\n'  # Diagnostic writes must not replace the original helper outcome.
+            'try:\n'
+            ' breadcrumb("fault-helper-stage", "entered")\n'
+            ' import subprocess,sys,pathlib\n'
+            ' breadcrumb("fault-helper-stage", "imports_done")\n'
+            ' breadcrumb("fault-helper-stage", "spawn_enter")\n'
+            f' p=subprocess.run([sys.executable,{str(child)!r}])\n'
+            ' breadcrumb("fault-helper-stage", "spawn_returned")\n'
+            ' pathlib.Path("fault-status").write_text(str(p.returncode))\n'
+            ' breadcrumb("fault-helper-stage", "status_written")\n'
+            f' sys.exit(0 if p.returncode == {expected} else 97)\n'
+            'except Exception as error:\n'
+            ' category = {OSError: "os_error", FileNotFoundError: "file_not_found",\n'
+            '  PermissionError: "permission_error", ImportError: "import_error",\n'
+            '  ModuleNotFoundError: "module_not_found", ValueError: "value_error",\n'
+            '  TypeError: "type_error"}.get(type(error), "other")\n'
+            ' breadcrumb("fault-helper-error", category)\n'
+            ' raise\n')
     command = shlex.quote(sys.executable.replace('\\', '/')) + ' -c ' + shlex.quote(script)
     result = execute(command, tmp_path, {'TOKEN': 'fixture-secret'}, 20,
                      admission=nullcontext, cancelled=lambda: False)
+
+    def diagnostic_value(name, allowed):
+        try:
+            with (tmp_path / name).open(encoding='ascii') as stream:
+                value = stream.read(64)
+        except FileNotFoundError:
+            return 'missing'
+        except (OSError, UnicodeError):
+            return 'unreadable'
+        return value if value in allowed else 'other'
+
+    print(json.dumps({
+        'schema': 'windows_exception_fixture_v1', 'kind': kind, 'helper_mode': helper_mode,
+        'result': {name: result[name] for name in (
+            'exit_code', 'timed_out', 'cancelled', 'output_withheld', '_cleanup_confirmed')},
+        'receipt_exists': (tmp_path / 'fault-status').exists(),
+        'receipt_status': diagnostic_value('fault-status', {'0', '1', '92', '94', '97', '100', '101', '2147483651'}),
+        'forward_first': forwarded.count(True), 'forward_second': forwarded.count(False),
+        'helper_stage': diagnostic_value('fault-helper-stage', {
+            'entered', 'imports_done', 'spawn_enter', 'spawn_returned', 'status_written'}),
+        'helper_error': diagnostic_value('fault-helper-error', {
+            'os_error', 'file_not_found', 'permission_error', 'import_error',
+            'module_not_found', 'value_error', 'type_error', 'other'}),
+    }, sort_keys=True))
     assert result['_cleanup_confirmed'] is True
     assert result['exit_code'] == 0 and not result['output_withheld']
     assert int((tmp_path / 'fault-status').read_text()) == expected

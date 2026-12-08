@@ -1,5 +1,33 @@
 """Pure acceptance predicate; native evidence must be supplied by the pump."""
 from dataclasses import dataclass
+from typing import Literal
+
+
+@dataclass(frozen=True)
+class StartupException:
+    code_class: Literal["breakpoint", "wow64_breakpoint", "other"]
+    first_chance: bool
+    initial_thread: bool
+    trusted_ntdll_identified: bool
+    exact_export_site: bool
+    startup_already_seen: bool
+    site_relation: Literal["exact_export", "next_byte", "other", "unidentified"]
+
+
+def first_startup_exception(previous: StartupException | None, code: int, first_chance: bool,
+                            initial_thread: bool, trusted_ntdll_identified: bool,
+                            exact_export_site: bool, startup_already_seen: bool,
+                            at_export_next_byte: bool = False) -> StartupException:
+    if previous is not None:
+        return previous
+    classes: dict[int, Literal["breakpoint", "wow64_breakpoint", "other"]] = {
+        0x80000003: "breakpoint", 0x4000001F: "wow64_breakpoint"}
+    relation: Literal["exact_export", "next_byte", "other", "unidentified"] = (
+        "unidentified" if not trusted_ntdll_identified else "exact_export" if exact_export_site
+        else "next_byte" if at_export_next_byte else "other")
+    return StartupException(classes.get(code, "other"), bool(first_chance), bool(initial_thread),
+                            bool(trusted_ntdll_identified), bool(exact_export_site),
+                            bool(startup_already_seen), relation)
 
 
 @dataclass(frozen=True)

@@ -1,7 +1,41 @@
 """Portable decision tests, NOT WinAPI simulation or native evidence."""
-from dataclasses import replace
+from dataclasses import asdict, replace
+import itertools
+import json
 
+import contract
 from contract import Evidence, confirmed
+
+
+def test_startup_diagnostic_has_only_allowlisted_class_and_boolean_gates():
+    fields = {"code_class", "first_chance", "initial_thread", "trusted_ntdll_identified",
+              "exact_export_site", "startup_already_seen", "site_relation"}
+    for code, expected in ((0x80000003, "breakpoint"), (0x4000001F, "wow64_breakpoint"),
+                           (0xE0424242, "other"), (0, "other"), (-1, "other")):
+        for gates in itertools.product((False, True), repeat=5):
+            snapshot = contract.first_startup_exception(None, code, *gates)
+            payload = json.loads(json.dumps(asdict(snapshot)))
+            assert set(payload) == fields
+            assert payload.pop("code_class") == expected
+            assert payload.pop("site_relation") in {
+                "exact_export", "next_byte", "other", "unidentified"}
+            assert all(type(value) is bool for value in payload.values())
+            assert tuple(payload.values()) == gates
+
+
+def test_first_startup_diagnostic_is_never_overwritten():
+    first = contract.first_startup_exception(None, 0xE0424242, True, False, False, False, False)
+    later = contract.first_startup_exception(first, 0x80000003, False, True, True, True, True)
+    assert later is first
+
+
+def test_startup_site_relation_is_fixed_and_only_uses_supplied_gates():
+    for identified, exact, next_byte in itertools.product((False, True), repeat=3):
+        snapshot = contract.first_startup_exception(
+            None, 0x80000003, True, True, identified, exact, False, next_byte)
+        expected = ("unidentified" if not identified else "exact_export" if exact
+                    else "next_byte" if next_byte else "other")
+        assert asdict(snapshot)["site_relation"] == expected
 
 
 def complete():

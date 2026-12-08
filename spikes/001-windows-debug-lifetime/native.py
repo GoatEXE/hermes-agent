@@ -9,7 +9,7 @@ import threading
 import time
 from types import SimpleNamespace
 
-from contract import Evidence, confirmed, exception_status
+from contract import Evidence, confirmed, exception_status, first_startup_exception
 
 D = C.c_uint32
 P = C.c_void_p
@@ -96,6 +96,7 @@ class Pump:
         self.suspend_verified = self.resumed = self.killed = False
         self.suppressed = self.historical = self.late_gate = self.pending_cancel = False
         self.forward_first = self.forward_second = 0
+        self.first_unknown_startup = None
         self.evidence = Evidence()
         self.job = None
         self.deadline = time.monotonic() + 20
@@ -206,6 +207,11 @@ class Pump:
                     self.forward_second += 1
             elif not member.startup:
                 # Unknown startup sites are forwarded, never swallowed.
+                self.first_unknown_startup = first_startup_exception(
+                    self.first_unknown_startup, info.record.code, bool(info.first),
+                    event.tid == member.tid, member.ntdll_base != 0, exact_site, member.startup,
+                    member.ntdll_base != 0
+                    and address == member.ntdll_base + self.startup_rva + 1)
                 self.fail("startup_exception")
         return status
 

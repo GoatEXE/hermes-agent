@@ -1,8 +1,9 @@
 # 001 — debug-event lifetime handles + existing Job containment
 
-## Verdict: PARTIAL — implementation only; native execution PENDING
+## Verdict: REFUSED — first native root startup failed; eight cases not executed
 
-**No Windows case has been executed by this worker. No feasibility, race repair,
+**The parent's native Windows root case failed at `1527aaa4be2ee94b3dd03e4f9c2f8d551f1bf0d7`.
+No feasibility, race repair,
 Git Bash compatibility, or production-readiness claim is made.** This is a
 throwaway CLI, not a production change. The existing fail-closed IOCP lifetime
 implementation is untouched.
@@ -47,7 +48,7 @@ Parent owns workflow edits, review, CI dispatch, staging, commits and publicatio
 The dispatch-only `.github/workflows/fork-debug-lifetime-probe.yml` runs this
 sequence on a fresh Windows x64 VM and retains only the aggregate JSON outputs.
 
-## Fixed cases (all native outcomes pending)
+## Fixed cases (root refused; all remaining native outcomes pending)
 
 | Case | Experiment | Required observed outcome |
 | --- | --- | --- |
@@ -129,6 +130,18 @@ native feasibility risk. Only same-bitness 64-bit layout is asserted here;
 WOW64, mixed-bitness/ARM64, arbitrary injected modules and alternate OS builds
 are not validated.
 
+`first_unknown_startup` in aggregate JSON is null unless an unknown startup
+exception reaches the existing refusal boundary. Otherwise it records the first
+such exception for the entire run, never the last: `code_class` is only
+`breakpoint`, `wow64_breakpoint` or `other`; the five gates are booleans
+(`first_chance`, `initial_thread`, `trusted_ntdll_identified`, `exact_export_site`,
+`startup_already_seen`). `site_relation` is only `exact_export`, `next_byte`,
+`other` or `unidentified`, comparing the already-read address privately to the
+trusted rebased export and its next byte. No raw code, address, offset, ID, path
+or payload is retained in this snapshot. This diagnostic adds no native queries
+and changes no exception disposition, whitelist, capture, continuation, kill or
+deadline behavior. A `next_byte` observation does not authorize swallowing it.
+
 The pump never dereferences debug strings, target memory, target image names,
 argv or environment. It does inspect owned LOAD image-file identity internally
 for startup recognition; no native paths, IDs, addresses, strings, raw exceptions,
@@ -143,19 +156,29 @@ demonstrates startup-file execution before sanitization and its absence afterwar
 
 ## Verification performed locally
 
-- Canonical `scripts/run_tests.sh` on `test_contract.py`: **3 passed**. These are
+- Canonical `scripts/run_tests.sh` on `test_contract.py` and `test_discovery.py`:
+  **7 passed** (6 pure contract/schema tests, 1 real-Bash discovery test). These are
   pure acceptance/exception-disposition tests, not simulated WinAPI evidence.
   The first run failed collection because the contract module did not exist;
   that is missing-implementation evidence, not a native RED reproduction.
-- Existing `.venv/bin/python` is **3.14.9**, not Python 3.11. All five Python files
+- Existing `.venv/bin/python` is **3.14.9**, not Python 3.11. All six Python files
   parse with `ast.parse(..., feature_version=(3, 11))`; no claim of execution in
   a real 3.11 interpreter.
 - Ruff check and per-new-file no-index diff whitespace checks passed. The actual
   non-Windows CLI subprocess returned exit **2** with fixed `not_executed` JSON.
   Portable fixture subprocesses returned actual exits **23** and **7**, with their
   expected markers; this does not exercise Windows lifecycle behavior.
-- **Native Windows root, Bash, admission, historical, late-create/cancel,
-  coverage-gap, exception and breakpoint cases: NOT EXECUTED / PENDING.**
+- Parent native run `48097440056`, job `147587355440`, at `1527aaa4be2ee94b3dd03e4f9c2f8d551f1bf0d7`:
+  **root REFUSED**, errors `proof` and `startup_exception`. There were 2 CREATE,
+  2 EXIT, 1 exception and 8 LOAD events. Both retained handles had EXIT continued
+  and signaled (`total=retained=continued=signaled=2`, `active=0`, root reaped).
+  Suspension was verified and resume occurred; root native/event exit was 1
+  after job kill, not the required 23. Completed handle cleanup is not a passing
+  startup or production-safety proof. The exact failed startup gate is currently
+  unknown: that run predates this first-exception diagnostic.
+- **All eight remaining native cases (`bash`, `deny`, `short`, `late`,
+  `outstanding`, `suppressed`, `exception`, `breakpoint`): NOT EXECUTED.**
+  This diagnostic patch has not been executed on native Windows locally.
 
 ## Primary Microsoft references
 

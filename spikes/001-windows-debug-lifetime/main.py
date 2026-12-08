@@ -120,6 +120,8 @@ def main():
         "historical": pump.historical, "late_gate": pump.late_gate,
         "cancel_with_event": pump.pending_cancel,
         "forward_first": pump.forward_first, "forward_second": pump.forward_second,
+        "first_unknown_startup": (asdict(pump.first_unknown_startup)
+                                  if pump.first_unknown_startup is not None else None),
     }, sort_keys=True))
     return 0 if accepted else 1
 

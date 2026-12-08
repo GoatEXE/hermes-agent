@@ -2,6 +2,11 @@ name: Fork diagnostic artifact-reuse probe (not release acceptance)
 run-name: Diagnostic only — source run ${{ inputs.source_run_id }} / harness ${{ github.sha }}
 
 on:
+  # Register this fork-only workflow without changing the default branch.
+  # Both jobs below remain dispatch-only, so this event installs nothing.
+  push:
+    branches: [feat/bitwarden-vault-secrets]
+    paths: [.github/workflows/fork-acceptance-probe.yml]
   workflow_dispatch:
     inputs:
       source_run_id:

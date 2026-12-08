@@ -23,6 +23,12 @@ may be required; do not disable operating-system protections globally.
 The diagnostic artifact-reuse workflow can select any one of these four formats
 with `package_target`, or all four with the default `all`. It never publishes;
 its old-package receipts cannot replace current-source release acceptance.
+Its `macos_runner` input permits the standard `xcode-27` Apple Silicon image
+as a bounded diagnostic alternative to `macos-15`; availability is not assumed.
+Both choices retain the ARM64 check and fresh hosted-VM requirements.
+Source admission uses the job's read-only Actions token for GitHub metadata,
+refuses redirects, and never emits the token; public shared-IP rate limits are
+not a reason to relax source-custody validation.
 
 The preview has a persistent fork-specific app identity and separate Hermes,
 Electron and shared-auth paths. It does not migrate the ordinary installation's

@@ -27,6 +27,12 @@ on:
         type: choice
         options: [all, windows-zip, windows-exe, macos-dmg, macos-zip]
         default: all
+      macos_runner:
+        description: Standard Apple Silicon image for diagnostic packages
+        required: true
+        type: choice
+        options: [macos-15, xcode-27]
+        default: macos-15
       source_run_id:
         description: Successful native-build source run ID (positive integer)
         required: true
@@ -96,6 +102,7 @@ jobs:
         id: packages
         env:
           PACKAGE_TARGET: ${{ inputs.package_target }}
+          MACOS_RUNNER: ${{ inputs.macos_runner }}
         run: |
           set -euo pipefail
           python3 -S - <<'PY'
@@ -105,11 +112,14 @@ jobs:
           target = os.environ['PACKAGE_TARGET']
           if target not in {'all', 'windows-zip', 'windows-exe', 'macos-dmg', 'macos-zip'}:
               raise SystemExit('Invalid package target')
+          macos_runner = os.environ['MACOS_RUNNER']
+          if macos_runner not in {'macos-15', 'xcode-27'}:
+              raise SystemExit('Invalid macOS runner')
           rows = [
               {'id': 'windows-exe', 'os': 'windows-2025', 'build': 'windows', 'suffix': 'win-x64.exe'},
               {'id': 'windows-zip', 'os': 'windows-2025', 'build': 'windows', 'suffix': 'win-x64-portable.zip'},
-              {'id': 'macos-dmg', 'os': 'macos-15', 'build': 'macos', 'suffix': 'mac-arm64.dmg'},
-              {'id': 'macos-zip', 'os': 'macos-15', 'build': 'macos', 'suffix': 'mac-arm64.zip'},
+              {'id': 'macos-dmg', 'os': macos_runner, 'build': 'macos', 'suffix': 'mac-arm64.dmg'},
+              {'id': 'macos-zip', 'os': macos_runner, 'build': 'macos', 'suffix': 'mac-arm64.zip'},
           ]
           if target != 'all':
               rows = [row for row in rows if row['id'] == target]
@@ -119,6 +129,7 @@ jobs:
       - name: Validate all inputs and read trusted source-run metadata
         id: validate
         env:
+          GH_TOKEN: ${{ github.token }}
           SOURCE_RUN_ID: ${{ inputs.source_run_id }}
           SOURCE_COMMIT: ${{ inputs.source_commit }}
           SOURCE_VERSION: ${{ inputs.source_version }}
@@ -146,14 +157,22 @@ jobs:
           repo = 'GoatEXE/hermes-agent'
           base = f'https://api.github.com/repos/{repo}/actions/runs/{run_id}'
 
+          class NoRedirect(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self, req, fp, code, msg, headers, newurl):
+                  return None
+
+          opener = urllib.request.build_opener(NoRedirect())
+
           def read_api(url):
-              # Public own-fork CI metadata only: no token enters this process.
+              # Avoid shared anonymous-IP limits with this job's read-only token.
+              # Never forward it through redirects or emit headers or token values.
               request = urllib.request.Request(url, headers={
                   'Accept': 'application/vnd.github+json',
+                  'Authorization': 'Bearer ' + os.environ['GH_TOKEN'],
                   'X-GitHub-Api-Version': '2022-11-28',
                   'User-Agent': 'fork-diagnostic-probe',
               })
-              with urllib.request.urlopen(request, timeout=60) as response:
+              with opener.open(request, timeout=60) as response:
                   return json.load(response)
 
           run = read_api(base)

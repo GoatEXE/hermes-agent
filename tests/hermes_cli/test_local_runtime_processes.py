@@ -153,12 +153,42 @@ def test_owner_exit_kills_router_tree_not_external(tmp_path, stop_mode, nested):
 def test_failed_setup_never_runs_child_and_releases_handles(tmp_path, monkeypatch, failure, tracked):
     import ctypes
     from ctypes import wintypes
+    import _winapi
     from hermes_cli.local_runtime import processes
 
     marker = tmp_path / 'child executed'
     jobs, children, handles = [], [], []
+    primary_threads = {}
+    primary_api = ctypes.WinDLL('kernel32', use_last_error=True)
+    for name, args, result in (
+        ('GetCurrentProcess', [], wintypes.HANDLE),
+        ('DuplicateHandle', [wintypes.HANDLE, wintypes.HANDLE, wintypes.HANDLE,
+                             ctypes.POINTER(wintypes.HANDLE), wintypes.DWORD,
+                             wintypes.BOOL, wintypes.DWORD], wintypes.BOOL),
+        ('SuspendThread', [wintypes.HANDLE], wintypes.DWORD),
+        ('ResumeThread', [wintypes.HANDLE], wintypes.DWORD),
+        ('CloseHandle', [wintypes.HANDLE], wintypes.BOOL),
+    ):
+        fn = getattr(primary_api, name)
+        fn.argtypes = args
+        fn.restype = result
+    real_create = _winapi.CreateProcess
     real_init = processes._WindowsJob.__init__
     real_assign = processes._WindowsJob.assign
+
+    def observe_create(*args, **kwargs):
+        result = real_create(*args, **kwargs)
+        # Popen closes the original primary-thread handle before assign(). Keep
+        # only a non-inheritable duplicate; never enumerate unrelated/AV threads.
+        duplicate = wintypes.HANDLE()
+        current = primary_api.GetCurrentProcess()
+        ok = primary_api.DuplicateHandle(current, result[1], current, ctypes.byref(duplicate),
+                                         0, False, 2)  # DUPLICATE_SAME_ACCESS
+        error = 0 if ok else ctypes.get_last_error()
+        primary_threads[result[2]] = (duplicate.value, error, args[5])
+        return result
+
+    monkeypatch.setattr(_winapi, 'CreateProcess', observe_create)
 
     def track_job(job):
         jobs.append(job)
@@ -182,7 +212,24 @@ def test_failed_setup_never_runs_child_and_releases_handles(tmp_path, monkeypatc
 
     def assign(job, proc):
         children.append(proc)
-        assert psutil.Process(proc.pid).status() == psutil.STATUS_STOPPED
+        thread, duplicate_error, creationflags = primary_threads.pop(proc.pid)
+        assert thread, ('DuplicateHandle failed', duplicate_error)
+        try:
+            # psutil's all-thread Waiting/Suspended snapshot is not the primary
+            # thread's suspend count (psutil/arch/windows/proc.c). CREATE_SUSPENDED
+            # promises the latter, not that every scheduler/AV thread is stopped.
+            # Win32 SuspendThread returns the PREVIOUS count: zero must fail even
+            # though this probe just suspended it. Restore only a positive count,
+            # so the probe never starts an incorrectly unsuspended primary thread.
+            # Microsoft: process-creation-flags; SuspendThread; ResumeThread.
+            previous = primary_api.SuspendThread(thread)
+            assert previous != 0xFFFFFFFF, ('SuspendThread failed', ctypes.get_last_error())
+            assert previous > 0, ('primary thread was runnable before assignment',
+                                  proc.pid, creationflags)
+            assert primary_api.ResumeThread(thread) == previous + 1, 'probe changed suspension state'
+            assert creationflags & 0x00000004  # Actual CreateProcess CREATE_SUSPENDED.
+        finally:
+            assert primary_api.CloseHandle(thread), 'probe leaked its primary-thread handle'
         assert not marker.exists()
         # Query the actual kernel object, not implementation source/constants.
         limits = processes._ExtendedLimits()
@@ -235,6 +282,9 @@ def test_failed_setup_never_runs_child_and_releases_handles(tmp_path, monkeypatc
             flags = wintypes.DWORD()
             assert not api.GetHandleInformation(handle, ctypes.byref(flags))
     finally:
+        for thread, _, _ in primary_threads.values():
+            if thread:
+                assert primary_api.CloseHandle(thread), 'probe leaked its primary-thread handle'
         for proc in children:
             if proc.poll() is None:
                 proc.kill()

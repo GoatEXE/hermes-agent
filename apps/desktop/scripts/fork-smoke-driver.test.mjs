@@ -11,6 +11,8 @@ import vm from 'node:vm'
 import { afterEach, beforeAll, describe, expect, it } from 'vitest'
 import { WebSocketServer } from 'ws'
 
+import * as smokeDriver from '../../../scripts/fork_release/smoke-driver.mjs'
+
 import {
   featureProbeSource,
   prepareFreshProfile,
@@ -136,6 +138,69 @@ describe('fork native smoke driver transport', () => {
     })
     assert.equal(closed, ['mint', 'admission', 'connect'].includes(failure) ? 0 : 1)
     assert.equal(timerCleared, true)
+  })
+})
+
+describe('fork Windows observer diagnostic (synthetic contracts, not native proof)', () => {
+  it('requires real process, creation-time and listener observations with bounded hidden children', () => {
+    const outputs = [JSON.stringify([{ ProcessId: 42, ParentProcessId: 1, ExecutablePath: 'synthetic', CommandLine: 'private-argv' }]), '1700000000000', '[42]']
+    const commands = []
+    const execute = (command, args, options) => {
+      expect(command).toBe('powershell.exe')
+      expect(args.slice(0, 3)).toEqual(['-NoProfile', '-NonInteractive', '-Command'])
+      expect(options).toEqual({ encoding: 'utf8', timeout: 30_000, windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] })
+      commands.push(command)
+      return { status: 0, stdout: outputs.shift(), stderr: 'private-stderr' }
+    }
+    expect(smokeDriver.probeWindowsObserver(43123, 42, execute)).toBeUndefined()
+    expect(commands).toHaveLength(3)
+  })
+
+  it.each([
+    ['process-table', 0, 'query'], ['process-table', 0, 'projection'],
+    ['process-table', 0, 'serialization'], ['creation-time', 1, 'query'], ['listener', 2, 'query'],
+    ['process-table', 0, 'startup'],
+  ])('reports only fixed %s/%s phase markers on timeout', (kind, index, phase) => {
+    const outputs = ['[{"ProcessId":42,"ParentProcessId":1,"ExecutablePath":"synthetic","CommandLine":"private-argv"}]', '1700000000000']
+    let calls = 0
+    const execute = () => calls++ < index
+      ? { status: 0, stdout: outputs.shift() }
+      : { status: null, stdout: 'private-native-process-list',
+        stderr: `private-native-stderr\n${phase === 'startup' ? '' : `fork-observer:${phase}\r\n`}fork-observer:private-profile\n`,
+        error: { code: 'ETIMEDOUT', message: 'private-native-error' } }
+    expect(() => smokeDriver.probeWindowsObserver(43123, 42, execute))
+      .toThrow(`Native observer probe failed (${kind}/${phase}; timeout)`)
+    expect(calls).toBe(index + 1)
+  })
+
+  it.each(['wrong-listener', 'empty-table', 'invalid-json', 'spawn', 'exit'])(
+    'fails closed on %s without propagating native data', failure => {
+      const outputs = [failure === 'empty-table' ? '[]' : failure === 'invalid-json' ? 'private-invalid-json'
+        : '[{"ProcessId":42,"ParentProcessId":1,"ExecutablePath":"synthetic","CommandLine":"private-argv"}]',
+      '1700000000000', '[999]']
+      const execute = () => ({ stdout: outputs.shift(), stderr: 'private-stderr',
+        status: failure === 'exit' ? 1 : 0, error: failure === 'spawn' ? { code: 'ENOENT', message: 'private-path' } : undefined })
+      const kind = failure === 'wrong-listener' ? 'listener' : 'process-table'
+      const reason = ['spawn', 'exit'].includes(failure) ? failure : 'invalid-output'
+      expect(() => smokeDriver.probeWindowsObserver(43123, 42, execute))
+        .toThrow(`Native observer probe failed (${kind}/startup; ${reason})`)
+    })
+
+  it('rejects shell-shaped targets before creating a child', () => {
+    let called = false
+    for (const [port, pid] of [['123;private', 42], [43123, '42;private'], [0, 42], [43123, -1]]) {
+      expect(() => smokeDriver.probeWindowsObserver(port, pid, () => { called = true })).toThrow('Invalid native observer probe target')
+    }
+    expect(called).toBe(false)
+  })
+
+  it('keeps diagnostic CLI admission on hosted runners only', () => {
+    const env = { ...process.env }
+    delete env.GITHUB_ACTIONS
+    const result = spawnSync(process.execPath, [driver, '--observer-probe'], { env, encoding: 'utf8', timeout: 30_000 })
+    expect(result.status).not.toBe(0)
+    expect(result.stderr).toContain('GitHub-hosted')
+    expect(result.stdout).not.toContain('passed')
   })
 })
 

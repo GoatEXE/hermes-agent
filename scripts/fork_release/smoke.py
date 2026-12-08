@@ -349,6 +349,14 @@ def installer_diagnostics(pid: int, env: dict[str, str], work: Path) -> dict:
         return {"diagnostics": "unavailable"}
 
 
+# Hosted Windows probe 48032663309: the 1,991,335,623-byte EXE was still
+# extracting/copying at 300s (193 CPU seconds, 14,212,896,327 bytes written,
+# 29,349 installed files + 64,038 temporary files, 215 GB free, no visible
+# windows). Give that full payload a bounded 15-minute rehearsal, not a
+# five-minute small-installer assumption. Progress never substitutes for exit 0.
+NSIS_INSTALL_TIMEOUT_SECONDS = 900
+
+
 def run_nsis(artifact: str, destination: str, env: dict[str, str], work: Path, *,
              artifact_size: int | None = None) -> None:
     command = nsis_command(artifact, destination)
@@ -357,22 +365,36 @@ def run_nsis(artifact: str, destination: str, env: dict[str, str], work: Path, *
             log.write((json.dumps({"installerPhase": phase, **data}) + "\n").encode("utf-8"))
             log.flush()
 
-        record("starting", artifactBytes=artifact_size, installTimeoutSeconds=300,
+        record("starting", artifactBytes=artifact_size, installTimeoutSeconds=NSIS_INSTALL_TIMEOUT_SECONDS,
                workVolumeFreeBytes=shutil.disk_usage(work).free)
-        deadline = time.monotonic() + 300
+        started = time.monotonic()
+        deadline = started + NSIS_INSTALL_TIMEOUT_SECONDS
+        next_observation = started + 30
         process = subprocess.Popen(command, env=env, cwd=work, stdout=log, stderr=subprocess.STDOUT)
         try:
-            try:
-                code = process.wait(timeout=30)
-            except subprocess.TimeoutExpired:
-                record("still-running", **{**installer_diagnostics(process.pid, env, work),
-                                          "workVolumeFreeBytes": shutil.disk_usage(work).free})
+            while True:
                 try:
-                    code = process.wait(timeout=max(0, deadline - time.monotonic()))
+                    # Startup and every diagnostic consume the same fixed budget.
+                    now = time.monotonic()
+                    remaining = deadline - now
+                    if remaining <= 0:
+                        raise subprocess.TimeoutExpired(command, NSIS_INSTALL_TIMEOUT_SECONDS)
+                    code = process.wait(timeout=max(0, min(next_observation - now, remaining)))
                 except subprocess.TimeoutExpired:
-                    record("timed-out", **{**installer_diagnostics(process.pid, env, work),
-                                          "workVolumeFreeBytes": shutil.disk_usage(work).free})
-                    raise subprocess.TimeoutExpired(command, 300) from None
+                    snapshot = installer_diagnostics(process.pid, env, work)
+                    # A diagnostic crossing the deadline is the final observation,
+                    # not permission for another wait or another diagnostic grace.
+                    elapsed = time.monotonic() - started
+                    expired = elapsed >= NSIS_INSTALL_TIMEOUT_SECONDS
+                    record("timed-out" if expired else "still-running", elapsedSeconds=elapsed,
+                           **{**snapshot, "workVolumeFreeBytes": shutil.disk_usage(work).free})
+                    if expired:
+                        raise subprocess.TimeoutExpired(command, NSIS_INSTALL_TIMEOUT_SECONDS) from None
+                    # Stay on the original cadence; skip missed slots rather
+                    # than replaying observations after startup or a slow probe.
+                    next_observation = started + (int(elapsed // 30) + 1) * 30
+                else:
+                    break
             if code != 0:
                 record("exited-nonzero", exitCode=code)
                 raise subprocess.CalledProcessError(code, command)

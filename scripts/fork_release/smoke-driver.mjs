@@ -1,5 +1,8 @@
 // Fork-native metadata smoke. No provider credentials and no mocked backend.
+import { spawnSync } from 'node:child_process'
+import { once } from 'node:events'
 import fs from 'node:fs'
+import { createServer } from 'node:net'
 import path from 'node:path'
 import { createRequire } from 'node:module'
 import { fileURLToPath, pathToFileURL } from 'node:url'
@@ -128,6 +131,65 @@ export async function featureProbeSource() {
   return `(async () => {\n${bundle.outputFiles[0].text}\nreturn (${readFeatureMetadata.toString()})(forkNativeTransport.openGatewaySocket)\n})()`
 }
 
+// Diagnostic only: these are the same OS queries as desktop-smoke-process.ts,
+// split at fixed boundaries to distinguish cold startup/autoload/query/JSON stalls.
+// No result from this probe is accepted as application/backend provenance.
+export function probeWindowsObserver(port, pid, execute = spawnSync) {
+  if (!Number.isInteger(port) || port < 1 || port > 65535 || !Number.isSafeInteger(pid) || pid < 1) {
+    throw new Error('Invalid native observer probe target')
+  }
+  const queries = [
+    { kind: 'process-table', query: '$rows = @(Get-CimInstance Win32_Process)',
+      projection: '$rows = @($rows | Select-Object ProcessId,ParentProcessId,ExecutablePath,CommandLine)',
+      serialize: 'ConvertTo-Json -Compress -InputObject $rows',
+      valid: rows => Array.isArray(rows) && rows.some(row => row.ProcessId === pid && Number.isInteger(row.ParentProcessId)
+        && typeof row.ExecutablePath === 'string' && typeof row.CommandLine === 'string') },
+    { kind: 'creation-time', query: `$row = Get-CimInstance Win32_Process -Filter 'ProcessId=${pid}' -ErrorAction Stop`,
+      projection: '$ms = ([DateTimeOffset]$row.CreationDate).ToUnixTimeMilliseconds()', serialize: '$ms',
+      valid: ms => Number.isSafeInteger(ms) && ms > 0 },
+    { kind: 'listener', query: `$rows = @(Get-NetTCPConnection -State Listen -LocalPort ${port} -ErrorAction Stop)`,
+      projection: '$rows = @($rows.OwningProcess | Sort-Object -Unique)',
+      serialize: 'ConvertTo-Json -Compress -InputObject $rows',
+      valid: rows => Array.isArray(rows) && rows.length === 1 && rows[0] === pid },
+  ]
+  const mark = phase => `[Console]::Error.WriteLine('fork-observer:${phase}')`
+  for (const query of queries) {
+    const script = [mark('started'), "$ErrorActionPreference = 'Stop'",
+      '[Console]::OutputEncoding = [Text.UTF8Encoding]::new()',
+      mark('query'), query.query, mark('projection'), query.projection,
+      mark('serialization'), query.serialize, mark('complete')].join('; ')
+    const result = execute('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', script],
+      { encoding: 'utf8', timeout: 30_000, windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] })
+    // Never interpolate arbitrary stderr, argv, JSON, OS paths or error.message.
+    const phases = ['started', 'query', 'projection', 'serialization', 'complete']
+    let phase = 'startup'
+    for (const line of String(result.stderr ?? '').split(/\r?\n/)) {
+      const found = phases.find(value => line === `fork-observer:${value}`)
+      if (found) phase = found
+    }
+    let failure = result.error?.code === 'ETIMEDOUT' ? 'timeout'
+      : result.error ? 'spawn' : result.status !== 0 ? 'exit' : null
+    if (!failure) {
+      try { if (!query.valid(JSON.parse(result.stdout))) failure = 'invalid-output' }
+      catch { failure = 'invalid-output' }
+    }
+    if (failure) throw new Error(`Native observer probe failed (${query.kind}/${phase}; ${failure})`)
+  }
+}
+
+async function runWindowsObserverProbe() {
+  if (process.platform !== 'win32') throw new Error('Native observer probe requires Windows')
+  const server = createServer()
+  try {
+    server.listen(0, '127.0.0.1')
+    await once(server, 'listening')
+    probeWindowsObserver(server.address().port, process.pid)
+    console.log('fork native observer probe: process-table, creation-time, listener passed (diagnostic only)')
+  } finally {
+    if (server.listening) await new Promise((resolve, reject) => server.close(error => error ? reject(error) : resolve()))
+  }
+}
+
 async function driverDependencies() {
   const require = createRequire(new URL('../../tests-js/package.json', import.meta.url))
   const { _electron } = require('@playwright/test')
@@ -195,11 +257,15 @@ async function runDriver(spec, dependencies) {
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
   try {
     admitDriver()
-    const dependencies = await driverDependencies()
-    if (process.argv[2] !== '--preflight') {
-      const spec = JSON.parse(fs.readFileSync(process.argv[2], 'utf8'))
-      if (spec.platform !== process.platform || spec.arch !== process.arch) throw new Error('Native driver target differs')
-      await runDriver(spec, dependencies)
+    if (process.argv[2] === '--observer-probe') {
+      await runWindowsObserverProbe()
+    } else {
+      const dependencies = await driverDependencies()
+      if (process.argv[2] !== '--preflight') {
+        const spec = JSON.parse(fs.readFileSync(process.argv[2], 'utf8'))
+        if (spec.platform !== process.platform || spec.arch !== process.arch) throw new Error('Native driver target differs')
+        await runDriver(spec, dependencies)
+      }
     }
   } catch (error) {
     console.error(`fork native driver: ${error.message}`)

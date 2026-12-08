@@ -9,6 +9,12 @@ on:
     paths: [.github/workflows/fork-acceptance-probe.yml]
   workflow_dispatch:
     inputs:
+      mode:
+        description: Package rehearsal or isolated Windows observer diagnostics
+        required: true
+        type: choice
+        options: [packages, observer]
+        default: packages
       source_run_id:
         description: Successful native-build source run ID (positive integer)
         required: true
@@ -149,8 +155,76 @@ jobs:
               output.write(f'prefix={identity}-{os.environ["SOURCE_VERSION"]}\n')
           PY
 
+  observer:
+    if: github.event_name == 'workflow_dispatch' && github.repository == 'GoatEXE/hermes-agent' && github.ref == 'refs/heads/feat/bitwarden-vault-secrets' && inputs.mode == 'observer'
+    needs: source
+    strategy:
+      fail-fast: false
+      matrix:
+        environment: [minimal, restored-module-path]
+    name: Windows observer diagnostics (${{ matrix.environment }})
+    runs-on: windows-2025
+    timeout-minutes: 15
+    env:
+      OBSERVER_ENVIRONMENT: ${{ matrix.environment }}
+    steps:
+      - name: Isolate state before Python or project imports
+        run: |
+          printf 'HERMES_HOME=%s/observer-home\nHERMES_RUNTIME_DIR=%s/observer-runtime\n' \
+            "$RUNNER_TEMP" "$RUNNER_TEMP" >> "$GITHUB_ENV"
+      - uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: ./.github/actions/setup-pm
+        with:
+          toolchain: all
+          extras: '["keychain"]'
+      - name: Probe actual OS query phases without installing or launching Electron
+        run: |
+          set -euo pipefail
+          python - <<'PY'
+          import os
+          from pathlib import Path
+          import subprocess
+          from hermes_platform.resolver import locate_command
+          from scripts.fork_release.smoke import child_environment, read_windows_folders
+
+          inherited = dict(os.environ)
+          work = Path(inherited['RUNNER_TEMP']) / 'observer-work'
+          work.mkdir(exist_ok=False)
+          (work / 'tmp').mkdir()
+          env = child_environment(inherited, work, native_folders=read_windows_folders())
+          mode = inherited['OBSERVER_ENVIRONMENT']
+          if mode == 'restored-module-path':
+              module_path = next((value for key, value in inherited.items() if key.upper() == 'PSMODULEPATH'), None)
+              if not module_path:
+                  raise SystemExit('Requested inherited PowerShell module path is unavailable')
+              env['PSModulePath'] = module_path
+          elif mode != 'minimal':
+              raise SystemExit('Unexpected observer environment mode')
+          driver = Path.cwd() / 'scripts/fork_release/smoke-driver.mjs'
+          with (Path(inherited['RUNNER_TEMP']) / 'observer.log').open('xb') as log:
+              print('Running fixed-phase Windows observer diagnostics: ' + mode, flush=True)
+              try:
+                  result = subprocess.run([*locate_command('node').command, str(driver), '--observer-probe'],
+                                          cwd=work, env=env, stdin=subprocess.DEVNULL,
+                                          stdout=log, stderr=subprocess.STDOUT, check=False, timeout=120)
+              except subprocess.TimeoutExpired:
+                  raise SystemExit('Observer diagnostic child exceeded its bounded deadline') from None
+          raise SystemExit(result.returncode)
+          PY
+      - name: Retain only fixed-phase observer diagnostics
+        if: always()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: fork-observer-${{ github.run_id }}-${{ matrix.environment }}
+          path: ${{ runner.temp }}/observer.log
+          if-no-files-found: warn
+          retention-days: 14
+
   probe:
-    if: github.event_name == 'workflow_dispatch' && github.repository == 'GoatEXE/hermes-agent' && github.ref == 'refs/heads/feat/bitwarden-vault-secrets'
+    if: github.event_name == 'workflow_dispatch' && github.repository == 'GoatEXE/hermes-agent' && github.ref == 'refs/heads/feat/bitwarden-vault-secrets' && inputs.mode == 'packages'
     needs: source
     strategy:
       fail-fast: false
@@ -165,11 +239,11 @@ jobs:
             build: windows
             suffix: win-x64-portable.zip
           - id: macos-dmg
-            os: macos-15
+            os: macos-latest
             build: macos
             suffix: mac-arm64.dmg
           - id: macos-zip
-            os: macos-15
+            os: macos-latest
             build: macos
             suffix: mac-arm64.zip
     name: Diagnostic old bytes / current harness (${{ matrix.id }})

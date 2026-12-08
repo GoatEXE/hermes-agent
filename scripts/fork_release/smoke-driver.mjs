@@ -7,6 +7,25 @@ import path from 'node:path'
 import { createRequire } from 'node:module'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 
+export function modulePathDiagnostic(env) {
+  const entries = Object.entries(env).filter(([key]) => key.toUpperCase() === 'PSMODULEPATH')
+  const casing = !entries.length ? 'absent' : entries.length > 1 ? 'multiple'
+    : ({ PSModulePath: 'canonical', PSMODULEPATH: 'uppercase', psmodulepath: 'lowercase' }[entries[0][0]] ?? 'other')
+  return { casing, PRESENT: entries.length > 0, NONEMPTY: entries.some(([, value]) => Boolean(value)) }
+}
+
+function environmentDiagnostic(environmentPhase, env, previous) {
+  const result = { environmentPhase, ...modulePathDiagnostic(env) }
+  if (previous) {
+    const entries = source => Object.entries(source).filter(([key]) => key.toUpperCase() === 'PSMODULEPATH')
+    const same = (left, right) => JSON.stringify(left.sort()) === JSON.stringify(right.sort())
+    const before = entries(previous), after = entries(env)
+    result.SAME_KEYS = same(before.map(([key]) => key), after.map(([key]) => key))
+    result.SAME_VALUES = same(before.map(([, value]) => value), after.map(([, value]) => value))
+  }
+  return JSON.stringify(result)
+}
+
 function samePath(left, right) {
   return typeof left === 'string' && typeof right === 'string' && fs.realpathSync(left) === fs.realpathSync(right)
 }
@@ -203,10 +222,10 @@ export async function runActualWindowsObserverProbe({ runtime = process, log = c
         runtime.env.GITHUB_ACTIONS !== 'true' || runtime.env.RUNNER_ENVIRONMENT !== 'github-hosted') {
       throw new Error('Unadmitted observer host')
     }
-    log(`fork actual observer: modulepath PRESENT=${Object.keys(runtime.env).some(key => key.toUpperCase() === 'PSMODULEPATH')}`)
+    log(environmentDiagnostic('node-before-observer', runtime.env))
     stage = 'library'
     log('fork actual observer: library')
-    const { readNativeProcesses, localBackendProcess } = await loadObserver()
+    const { readNativeProcesses, localBackendProcess, processStartTime } = await loadObserver()
     stage = 'listen'
     log('fork actual observer: listen')
     server = makeServer()
@@ -216,6 +235,10 @@ export async function runActualWindowsObserverProbe({ runtime = process, log = c
     log('fork actual observer: process-table')
     const own = readNativeProcesses().find(row => row.pid === runtime.pid)
     if (!own || own.parentPid !== runtime.ppid) throw new Error('Invalid own process')
+    stage = 'creation-time'
+    log('fork actual observer: creation-time')
+    const started = processStartTime(runtime.pid)
+    if (!Number.isFinite(started) || started <= 0) throw new Error('Unreadable own creation time')
     stage = 'listener'
     log('fork actual observer: listener')
     const backend = await localBackendProcess(server.address().port, runtime.ppid)
@@ -257,13 +280,15 @@ function admitDriver() {
 
 // Use the same installed Electron / preload bridge / OS-listener provenance as
 // tests/install/e2e-assets/desktop-smoke.ts, but no mock provider, chat, or credentials.
-async function runDriver(spec, dependencies) {
+export async function runDriver(spec, dependencies, { env = process.env, log = console.log } = {}) {
   const { _electron, pickAppWindow, localBackendProcess, assertBackendOrigin } = dependencies
   let app
   prepareFreshProfile(spec)
+  const beforeLaunch = { ...env }
+  log(environmentDiagnostic('node-before-launch', env))
   try {
     app = await _electron.launch({ executablePath: spec.exe, cwd: spec.work,
-      env: process.env, args: [`--user-data-dir=${spec.userData}`], timeout: 120_000 })
+      env, args: [`--user-data-dir=${spec.userData}`], timeout: 120_000 })
     const page = await pickAppWindow(app, () => {})
     const native = await app.evaluate(({ app: electronApp }) => ({
       pid: process.pid, executable: process.execPath, resources: process.resourcesPath,
@@ -282,8 +307,17 @@ async function runDriver(spec, dependencies) {
     if (connection.mode !== 'local' || !['127.0.0.1', 'localhost', '[::1]'].includes(base.hostname)) {
       throw new Error('Installed app did not resolve its own local backend')
     }
-    const backend = localBackendProcess(Number(base.port), native.pid, spec.hermesHome)
-    assertBackendOrigin(backend, spec.payloadRoot, 'bundled', { appReportedRoot: identity.hermesRoot, installedCommit: spec.commit })
+    log(environmentDiagnostic('node-before-observer', env, beforeLaunch))
+    let observerPhase = 'listener'
+    try {
+      const backend = localBackendProcess(Number(base.port), native.pid, spec.hermesHome)
+      observerPhase = 'origin-check'
+      assertBackendOrigin(backend, spec.payloadRoot, 'bundled', { appReportedRoot: identity.hermesRoot, installedCommit: spec.commit })
+    } catch (error) {
+      // execFileSync errors contain native argv/stderr/process data. Never retain them.
+      const kind = error?.code === 'ETIMEDOUT' ? 'timeout' : error?.code === 'ENOENT' ? 'spawn' : 'error'
+      throw new Error(`Native backend observer failed (${observerPhase}; ${kind})`)
+    }
     const metadata = await page.evaluate(await featureProbeSource())
     validateFeatureMetadata(metadata)
     await page.screenshot({ path: path.join(spec.work, 'installed-window.png') })

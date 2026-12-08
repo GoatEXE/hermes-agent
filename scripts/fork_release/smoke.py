@@ -189,6 +189,39 @@ def child_environment(inherited: dict[str, str], work: Path, *,
     return env
 
 
+def module_path_diagnostic(env: dict[str, str]) -> dict:
+    entries = {key: value for key, value in env.items() if key.upper() == "PSMODULEPATH"}
+    casing = "absent" if not entries else "multiple" if len(entries) > 1 else {
+        "PSModulePath": "canonical", "PSMODULEPATH": "uppercase", "psmodulepath": "lowercase",
+    }.get(next(iter(entries)), "other")
+    return {"casing": casing, "PRESENT": bool(entries), "NONEMPTY": any(entries.values())}
+
+
+def record_environment_diagnostics(inherited: dict[str, str], child: dict[str, str], *, stream=None) -> None:
+    # Compare privately: neither values, hashes nor arbitrary key spellings leave this boundary.
+    before = {key: value for key, value in inherited.items() if key.upper() == "PSMODULEPATH"}
+    after = {key: value for key, value in child.items() if key.upper() == "PSMODULEPATH"}
+    print(json.dumps({"environmentPhase": "python-incoming", **module_path_diagnostic(inherited)}),
+          file=stream, flush=True)
+    print(json.dumps({"environmentPhase": "python-child", **module_path_diagnostic(child),
+                      "SAME_KEYS": before.keys() == after.keys(),
+                      "SAME_VALUES": sorted(before.values()) == sorted(after.values())}), file=stream, flush=True)
+
+
+def observer_environment(child: dict[str, str], inherited: dict[str, str], mode: str) -> dict[str, str]:
+    if mode == "inherited":
+        return child
+    if mode not in {"minimal", "restored-module-path"}:
+        raise ValueError("Unexpected observer environment mode")
+    env = {key: value for key, value in child.items() if key.upper() != "PSMODULEPATH"}
+    if mode == "restored-module-path":
+        module_path = next((value for key, value in inherited.items() if key.upper() == "PSMODULEPATH"), None)
+        if not module_path:
+            raise ValueError("Requested inherited PowerShell module path is unavailable")
+        env["PSModulePath"] = module_path
+    return env
+
+
 def nsis_command(artifact: str, destination: str) -> str:
     if not all(PureWindowsPath(p).is_absolute() and not any(c in p for c in '\r\n"')
                for p in (artifact, destination)):
@@ -476,7 +509,9 @@ def execute_smoke(request: SmokeRequest, arch: str, node: str) -> None:
     hermes_home, user_data = sandbox_paths(request.work, request.platform, request.config, native_folders=native_folders)
     # Each format needs its own fresh hosted VM. Never wipe a previous profile.
     require_fresh_profile(hermes_home, user_data)
-    env = child_environment(dict(os.environ), request.work, native_folders=native_folders)
+    inherited = dict(os.environ)
+    env = child_environment(inherited, request.work, native_folders=native_folders)
+    record_environment_diagnostics(inherited, env)
     request.work.mkdir(parents=True, exist_ok=False)
     work_directories = ["HERMES_HOME", "HERMES_DESKTOP_USER_DATA_DIR", "XDG_CONFIG_HOME",
                         "XDG_DATA_HOME", "XDG_CACHE_HOME", "TMPDIR"]

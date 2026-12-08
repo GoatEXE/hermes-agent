@@ -15,6 +15,12 @@ on:
         type: choice
         options: [packages, observer]
         default: packages
+      package_target:
+        description: Package formats to rehearse (ignored in observer mode)
+        required: true
+        type: choice
+        options: [all, windows-zip]
+        default: all
       source_run_id:
         description: Successful native-build source run ID (positive integer)
         required: true
@@ -52,12 +58,37 @@ jobs:
       commit: ${{ steps.validate.outputs.commit }}
       version: ${{ steps.validate.outputs.version }}
       prefix: ${{ steps.identity.outputs.prefix }}
+      package-matrix: ${{ steps.packages.outputs.matrix }}
     steps:
       - name: Isolate state before Python or project imports
         run: |
           set -euo pipefail
           printf 'HERMES_HOME=%s/probe-home\nHERMES_RUNTIME_DIR=%s/probe-runtime\n' \
             "$RUNNER_TEMP" "$RUNNER_TEMP" >> "$GITHUB_ENV"
+      - name: Select bounded package matrix
+        id: packages
+        env:
+          PACKAGE_TARGET: ${{ inputs.package_target }}
+        run: |
+          set -euo pipefail
+          python3 -S - <<'PY'
+          import json
+          import os
+
+          target = os.environ['PACKAGE_TARGET']
+          if target not in {'all', 'windows-zip'}:
+              raise SystemExit('Invalid package target')
+          rows = [
+              {'id': 'windows-exe', 'os': 'windows-2025', 'build': 'windows', 'suffix': 'win-x64.exe'},
+              {'id': 'windows-zip', 'os': 'windows-2025', 'build': 'windows', 'suffix': 'win-x64-portable.zip'},
+              {'id': 'macos-dmg', 'os': 'macos-latest', 'build': 'macos', 'suffix': 'mac-arm64.dmg'},
+              {'id': 'macos-zip', 'os': 'macos-latest', 'build': 'macos', 'suffix': 'mac-arm64.zip'},
+          ]
+          if target == 'windows-zip':
+              rows = [row for row in rows if row['id'] == target]
+          with open(os.environ['GITHUB_OUTPUT'], 'a', encoding='utf-8') as output:
+              output.write('matrix=' + json.dumps({'include': rows}, separators=(',', ':')) + '\n')
+          PY
       - name: Validate all inputs and read trusted source-run metadata
         id: validate
         env:
@@ -161,7 +192,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        environment: [minimal, restored-module-path]
+        environment: [inherited, minimal, restored-module-path]
         observer: [phased, production-library]
     name: Windows observer diagnostics (${{ matrix.observer }} / ${{ matrix.environment }})
     runs-on: windows-2025
@@ -194,30 +225,26 @@ jobs:
           from pathlib import Path
           import subprocess
           from hermes_platform.resolver import locate_command
-          from scripts.fork_release.smoke import child_environment, read_windows_folders
+          from scripts.fork_release.smoke import (
+              child_environment, observer_environment, read_windows_folders, record_environment_diagnostics,
+          )
 
           inherited = dict(os.environ)
           work = Path(inherited['RUNNER_TEMP']) / 'observer-work'
           work.mkdir(exist_ok=False)
           (work / 'tmp').mkdir()
           env = child_environment(inherited, work, native_folders=read_windows_folders())
-          # The child allowlist now preserves this key. Remove every spelling
-          # before either leg, so minimal is truly stripped on fresh runners.
-          env = {key: value for key, value in env.items() if key.upper() != 'PSMODULEPATH'}
           mode = inherited['OBSERVER_ENVIRONMENT']
-          if mode == 'restored-module-path':
-              module_path = next((value for key, value in inherited.items() if key.upper() == 'PSMODULEPATH'), None)
-              if not module_path:
-                  raise SystemExit('Requested inherited PowerShell module path is unavailable')
-              env['PSModulePath'] = module_path
-          elif mode != 'minimal':
-              raise SystemExit('Unexpected observer environment mode')
+          # The inherited control keeps child_environment's exact dict/spelling;
+          # only minimal/restored strip keys, and only restored inserts canonical case.
+          env = observer_environment(env, inherited, mode)
           flags = {'phased': '--observer-probe', 'production-library': '--actual-observer-probe'}
           observer = inherited['OBSERVER_IMPLEMENTATION']
           if observer not in flags:
               raise SystemExit('Unexpected observer implementation')
           driver = Path.cwd() / 'scripts/fork_release/smoke-driver.mjs'
-          with (Path(inherited['RUNNER_TEMP']) / 'observer.log').open('xb') as log:
+          with (Path(inherited['RUNNER_TEMP']) / 'observer.log').open('x', encoding='utf-8') as log:
+              record_environment_diagnostics(inherited, env, stream=log)
               print('Running diagnostic-only Windows observer: ' + observer + ' / ' + mode, flush=True)
               try:
                   result = subprocess.run([*locate_command('node').command, str(driver), flags[observer]],
@@ -241,24 +268,7 @@ jobs:
     needs: source
     strategy:
       fail-fast: false
-      matrix:
-        include:
-          - id: windows-exe
-            os: windows-2025
-            build: windows
-            suffix: win-x64.exe
-          - id: windows-zip
-            os: windows-2025
-            build: windows
-            suffix: win-x64-portable.zip
-          - id: macos-dmg
-            os: macos-latest
-            build: macos
-            suffix: mac-arm64.dmg
-          - id: macos-zip
-            os: macos-latest
-            build: macos
-            suffix: mac-arm64.zip
+      matrix: ${{ fromJSON(needs.source.outputs.package-matrix) }}
     name: Diagnostic old bytes / current harness (${{ matrix.id }})
     runs-on: ${{ matrix.os }}
     timeout-minutes: 30

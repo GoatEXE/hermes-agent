@@ -183,7 +183,7 @@ function linuxListeningPid(port: number, candidates: NativeProcess[]): number[] 
 }
 
 /** Epoch seconds a live process started (psutil's `create_time` basis), or null when unreadable. */
-function processStartTime(pid: number): number | null {
+export function processStartTime(pid: number): number | null {
   try {
     if (process.platform === 'linux') {
       // psutil: boot time + field 22 (starttime, clock ticks), read after the `(comm)` field.

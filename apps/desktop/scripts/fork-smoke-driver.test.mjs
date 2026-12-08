@@ -210,7 +210,7 @@ describe('actual shared Windows observer diagnostic (synthetic contracts, not na
 
   it('calls the shared observer against its real loopback listener using parent ancestry only', async () => {
     const { createConnection } = await import('node:net')
-    let port, read = 0, matched = 0
+    let port, read = 0, matched = 0, timed = 0
     const logs = []
     await smokeDriver.runActualWindowsObserverProbe({ runtime: runtime(), log: text => logs.push(text),
       loadObserver: async () => ({
@@ -218,6 +218,11 @@ describe('actual shared Windows observer diagnostic (synthetic contracts, not na
           expect(args).toEqual([])
           read++
           return [{ pid: process.pid, parentPid: process.ppid }]
+        },
+        processStartTime(pid) {
+          expect(pid).toBe(process.pid)
+          timed++
+          return 1700000000
         },
         async localBackendProcess(...args) {
           expect(args).toHaveLength(2)
@@ -230,8 +235,11 @@ describe('actual shared Windows observer diagnostic (synthetic contracts, not na
           return { pid: process.pid, parentPid: process.ppid, ownership: 'child' }
         }
       }) })
-    expect([read, matched]).toEqual([1, 1])
-    expect(logs).toContain('fork actual observer: modulepath PRESENT=true')
+    expect([read, timed, matched]).toEqual([1, 1, 1])
+    expect(logs).toContain('fork actual observer: creation-time')
+    expect(logs.join('\n')).not.toContain('1700000000')
+    expect(logs).toContain(JSON.stringify({ environmentPhase: 'node-before-observer',
+      casing: 'other', PRESENT: true, NONEMPTY: true }))
     expect(logs.at(-1)).toBe('fork actual observer: complete (diagnostic only)')
     const socket = createConnection({ host: '127.0.0.1', port })
     await expect(once(socket, 'connect')).rejects.toMatchObject({ code: 'ECONNREFUSED' })
@@ -239,15 +247,15 @@ describe('actual shared Windows observer diagnostic (synthetic contracts, not na
     expect(logs.join('\n')).not.toContain('private')
   })
   it.each([
-    ['library', 'error'], ['process-table', 'timeout'], ['listener', 'spawn'],
+    ['library', 'error'], ['process-table', 'timeout'], ['creation-time', 'timeout'], ['listener', 'spawn'],
     ['own-pid', 'error'], ['parent-pid', 'error'], ['wrong-listener', 'error'], ['wrong-ownership', 'error']
   ])('sanitizes %s failure and closes its real listener', async (failure, kind) => {
     const { createServer } = await import('node:net')
     let server
     const logs = []
     const error = Object.assign(new Error('private-error argv token stderr raw-json'),
-      { code: failure === 'process-table' ? 'ETIMEDOUT' : failure === 'listener' ? 'ENOENT' : 'private-code' })
-    const stage = failure === 'library' ? 'library'
+      { code: ['process-table', 'creation-time'].includes(failure) ? 'ETIMEDOUT' : failure === 'listener' ? 'ENOENT' : 'private-code' })
+    const stage = failure === 'library' ? 'library' : failure === 'creation-time' ? 'creation-time'
       : ['own-pid', 'parent-pid', 'process-table'].includes(failure) ? 'process-table' : 'listener'
     await expect(smokeDriver.runActualWindowsObserverProbe({ runtime: runtime(), log: text => logs.push(text),
       makeServer: () => { server = createServer(); return server },
@@ -259,6 +267,7 @@ describe('actual shared Windows observer diagnostic (synthetic contracts, not na
             return [{ pid: failure === 'own-pid' ? -1 : process.pid,
               parentPid: failure === 'parent-pid' ? -1 : process.ppid }]
           },
+          processStartTime: () => { if (failure === 'creation-time') throw error; return 1700000000 },
           localBackendProcess() {
             if (failure === 'listener') throw error
             return { pid: failure === 'wrong-listener' ? -1 : process.pid, parentPid: process.ppid,
@@ -268,6 +277,19 @@ describe('actual shared Windows observer diagnostic (synthetic contracts, not na
       } })).rejects.toThrow(`Actual observer probe failed (${stage}; ${kind})`)
     if (server) expect(server.listening).toBe(false)
     expect(logs.join('\n')).not.toMatch(/private|complete/)
+  })
+
+  it.each([null, undefined, NaN, Infinity, 0, -1])('fails closed on unreadable creation time without outputting it: %s', async value => {
+    const logs = []
+    let observed = false
+    await expect(smokeDriver.runActualWindowsObserverProbe({ runtime: runtime(), log: text => logs.push(text),
+      loadObserver: async () => ({
+        readNativeProcesses: () => [{ pid: process.pid, parentPid: process.ppid }],
+        processStartTime: pid => { expect(pid).toBe(process.pid); return value },
+        localBackendProcess: () => { observed = true; return { pid: process.pid, parentPid: process.ppid, ownership: 'child' } },
+      }) })).rejects.toMatchObject({ message: 'Actual observer probe failed (creation-time; error)' })
+    expect(observed).toBe(false)
+    expect(logs.join('\n')).not.toMatch(/complete|private|1700000000/)
   })
 
   it('sanitizes a failed close rather than claiming completion', async () => {
@@ -283,6 +305,7 @@ describe('actual shared Windows observer diagnostic (synthetic contracts, not na
       },
       loadObserver: async () => ({
         readNativeProcesses: () => [{ pid: process.pid, parentPid: process.ppid }],
+        processStartTime: () => 1700000000,
         localBackendProcess: () => ({ pid: process.pid, parentPid: process.ppid, ownership: 'child' })
       }) })).rejects.toThrow('Actual observer probe failed (cleanup; error)')
     expect(server.listening).toBe(false)
@@ -302,7 +325,8 @@ describe('actual shared Windows observer diagnostic (synthetic contracts, not na
       }, loadObserver: async () => ({ readNativeProcesses: () => { queried = true } }) }))
       .rejects.toThrow('Actual observer probe failed (listen; error)')
     expect(queried).toBe(false)
-    expect(logs).toContain('fork actual observer: modulepath PRESENT=false')
+    expect(logs).toContain(JSON.stringify({ environmentPhase: 'node-before-observer',
+      casing: 'absent', PRESENT: false, NONEMPTY: false }))
     expect(logs.join('\n')).not.toMatch(/complete|private/)
   })
 
@@ -331,6 +355,81 @@ describe('actual shared Windows observer diagnostic (synthetic contracts, not na
       encoding: 'utf8', timeout: 30_000 })
     expect(result.status).toBe(1)
     expect(result.stderr.trim()).toBe('fork native driver: Actual observer probe failed (admission; error)')
+  })
+})
+
+describe('module path diagnostics (synthetic contracts)', () => {
+  it.each([
+    [{}, 'absent', false, false], [{ PSModulePath: 'private-value' }, 'canonical', true, true],
+    [{ PSMODULEPATH: 'private-value' }, 'uppercase', true, true], [{ psmodulepath: '' }, 'lowercase', true, false],
+    [{ pSmOdUlEpAtH: 'private-value' }, 'other', true, true],
+    [{ PSModulePath: '', PSMODULEPATH: 'private-value' }, 'multiple', true, true],
+  ])('reports only fixed categories and casefolded booleans: %s', (env, casing, PRESENT, NONEMPTY) => {
+    expect(smokeDriver.modulePathDiagnostic({ ...env, 'private-key': 'private-secret' }))
+      .toEqual({ casing, PRESENT, NONEMPTY })
+  })
+})
+
+describe('installed driver observer boundary (synthetic contracts, not native proof)', () => {
+  it.each([
+    ['unchanged', 'uppercase', true, true], ['case', 'canonical', false, true],
+    ['value', 'uppercase', true, false], ['missing', 'absent', false, false],
+    ['origin', 'uppercase', true, true], ['unknown-error', 'uppercase', true, true],
+  ])('measures %s environment at both boundaries and fails closed without native error data', async (change, casing, SAME_KEYS, SAME_VALUES) => {
+    const work = tempDirectory()
+    const spec = { platform: 'win32', arch: 'x64', commit: 'a'.repeat(40), work,
+      appName: 'Synthetic', version: '1.2.3-nightly.1', updateMechanism: 'external',
+      proof: path.join(work, 'no-proof.json') }
+    for (const key of ['exe', 'resources', 'osHome', 'payloadRoot']) {
+      spec[key] = path.join(work, key)
+      fs.mkdirSync(spec[key])
+    }
+    spec.hermesHome = path.join(work, 'fresh-hermes')
+    spec.userData = path.join(work, 'fresh-user-data')
+    const identity = { ...spec, pid: process.pid, executable: spec.exe, home: spec.osHome,
+      hermesRoot: path.join(spec.hermesHome, 'hermes-agent'), payload: 'bundled' }
+    const env = { PSMODULEPATH: 'private-module-value', 'private-key': 'private-secret' }
+    const logs = []
+    let closed = 0, observed = 0, origin = 0
+    const nativeError = Object.assign(new Error('private argv stderr process-table auth path'),
+      { code: change === 'unknown-error' ? 'private-code' : 'ETIMEDOUT' })
+    const dependencies = {
+      _electron: { async launch(options) {
+        expect(logs.map(JSON.parse)).toEqual([{ environmentPhase: 'node-before-launch',
+          casing: 'uppercase', PRESENT: true, NONEMPTY: true }])
+        expect(options).toEqual({ executablePath: spec.exe, cwd: work, env,
+          args: [`--user-data-dir=${spec.userData}`], timeout: 120_000 })
+        if (change === 'case') { delete env.PSMODULEPATH; env.PSModulePath = 'private-module-value' }
+        if (change === 'value') env.PSMODULEPATH = 'private-changed'
+        if (change === 'missing') delete env.PSMODULEPATH
+        return { evaluate: async () => identity, close: async () => { closed++ } }
+      } },
+      pickAppWindow: async () => {
+        const results = [identity, { mode: 'local', baseUrl: 'http://127.0.0.1:43123' }]
+        return { evaluate: async () => results.shift() }
+      },
+      localBackendProcess(...args) {
+        observed++
+        expect(args).toEqual([43123, process.pid, spec.hermesHome])
+        expect(JSON.parse(logs.at(-1))).toEqual({ environmentPhase: 'node-before-observer',
+          casing, PRESENT: change !== 'missing', NONEMPTY: change !== 'missing', SAME_KEYS, SAME_VALUES })
+        if (change !== 'origin') throw nativeError
+        return { private: 'private-process-data' }
+      },
+      assertBackendOrigin(backend, ...args) {
+        origin++
+        expect(backend).toEqual({ private: 'private-process-data' })
+        expect(args).toEqual([spec.payloadRoot, 'bundled', { appReportedRoot: identity.hermesRoot, installedCommit: spec.commit }])
+        throw nativeError
+      },
+    }
+    const phase = change === 'origin' ? 'origin-check' : 'listener'
+    const category = change === 'unknown-error' ? 'error' : 'timeout'
+    await expect(smokeDriver.runDriver(spec, dependencies, { env, log: text => logs.push(text) }))
+      .rejects.toMatchObject({ message: `Native backend observer failed (${phase}; ${category})` })
+    expect([closed, observed, origin]).toEqual([1, 1, change === 'origin' ? 1 : 0])
+    expect(fs.existsSync(spec.proof)).toBe(false)
+    expect(logs.join('\n')).not.toMatch(/private|argv|auth|path/i)
   })
 })
 

@@ -62,7 +62,7 @@ jobs:
             os: windows-2025
             platform: win32
           - id: macos
-            os: macos-15
+            os: macos-latest
             platform: darwin
     name: Native build (${{ matrix.id }})
     runs-on: ${{ matrix.os }}
@@ -157,11 +157,11 @@ jobs:
             build: windows
             suffix: win-x64-portable.zip
           - id: macos-dmg
-            os: macos-15
+            os: macos-latest
             build: macos
             suffix: mac-arm64.dmg
           - id: macos-zip
-            os: macos-15
+            os: macos-latest
             build: macos
             suffix: mac-arm64.zip
     # One format per fresh hosted OS account; never reuse or delete an old profile.

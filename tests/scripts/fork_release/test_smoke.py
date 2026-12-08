@@ -154,6 +154,75 @@ def test_child_environment_preserves_powershell_module_discovery(tmp_path, modul
     assert env["HERMES_HOME"] == str(tmp_path / "hermes-home")
 
 
+@pytest.mark.parametrize("mode", ["inherited", "minimal", "restored-module-path"])
+def test_observer_environment_control_keeps_inherited_spelling_unchanged(tmp_path, mode):
+    inherited = {"PSMODULEPATH": "private-module-value", "OPENAI_API_KEY": "private-secret"}
+    child = smoke.child_environment(inherited, tmp_path)
+    before = dict(child)
+    result = smoke.observer_environment(child, inherited, mode)
+    assert child == before
+    assert "OPENAI_API_KEY" not in result
+    if mode == "inherited":
+        assert result is child
+        assert result["PSMODULEPATH"] == inherited["PSMODULEPATH"]
+        assert "PSModulePath" not in result
+    elif mode == "minimal":
+        assert not any(key.upper() == "PSMODULEPATH" for key in result)
+    else:
+        assert result["PSModulePath"] == inherited["PSMODULEPATH"]
+        assert "PSMODULEPATH" not in result
+
+
+def test_observer_environment_rejects_unknown_mode_or_missing_restore():
+    with pytest.raises(ValueError, match="observer environment"):
+        smoke.observer_environment({}, {}, "private-unknown-mode")
+    with pytest.raises(ValueError, match="unavailable"):
+        smoke.observer_environment({}, {}, "restored-module-path")
+
+
+@pytest.mark.parametrize("env,casing,present,nonempty", [
+    ({}, "absent", False, False), ({"PSModulePath": "private-value"}, "canonical", True, True),
+    ({"PSMODULEPATH": "private-value"}, "uppercase", True, True),
+    ({"psmodulepath": ""}, "lowercase", True, False),
+    ({"pSmOdUlEpAtH": "private-value"}, "other", True, True),
+    ({"PSModulePath": "", "PSMODULEPATH": "private-value"}, "multiple", True, True),
+])
+def test_module_path_diagnostic_never_emits_values_or_arbitrary_keys(env, casing, present, nonempty):
+    env = {**env, "private-key": "private-secret"}
+    assert smoke.module_path_diagnostic(env) == {"casing": casing, "PRESENT": present, "NONEMPTY": nonempty}
+
+
+def test_package_environment_diagnostics_precede_first_native_child(synthetic_install, monkeypatch, capsys):
+    request, _, _ = synthetic_install
+    monkeypatch.delenv("PSModulePath", raising=False)
+    monkeypatch.setenv("PSMODULEPATH", "private-module-value")
+    monkeypatch.setenv("private-key", "private-secret")
+
+    def stop_at_preflight(*args):
+        assert args[0][-1] == "--preflight"
+        raise ValueError("synthetic-stop-before-install")
+
+    monkeypatch.setattr(smoke, "run_native", stop_at_preflight)
+    with pytest.raises(ValueError, match="synthetic-stop-before-install"):
+        smoke.execute_smoke(request, "arm64", "unused-node")
+    lines = [json.loads(line) for line in capsys.readouterr().out.splitlines()]
+    assert lines == [
+        {"environmentPhase": "python-incoming", "casing": "uppercase", "PRESENT": True, "NONEMPTY": True},
+        {"environmentPhase": "python-child", "casing": "uppercase", "PRESENT": True, "NONEMPTY": True,
+         "SAME_KEYS": True, "SAME_VALUES": True},
+    ]
+
+
+def test_environment_comparison_distinguishes_case_from_private_value(capsys):
+    smoke.record_environment_diagnostics({"PSMODULEPATH": "private-value"}, {"PSModulePath": "private-value"})
+    child = json.loads(capsys.readouterr().out.splitlines()[-1])
+    assert child["SAME_KEYS"] is False and child["SAME_VALUES"] is True
+    smoke.record_environment_diagnostics({"PSMODULEPATH": "private-value"}, {"PSMODULEPATH": "private-changed"})
+    child = json.loads(capsys.readouterr().out.splitlines()[-1])
+    assert child["SAME_KEYS"] is True and child["SAME_VALUES"] is False
+    assert "private" not in json.dumps(child)
+
+
 def test_nsis_command_has_unquoted_absolute_destination_last():
     command = smoke.nsis_command(r"C:\downloads\Preview Setup.exe", r"C:\smoke root\install")
     assert command == '\"C:\\downloads\\Preview Setup.exe\" /S /D=C:\\smoke root\\install'

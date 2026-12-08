@@ -15,6 +15,7 @@ import { assertChatCommit, newCompletedPair, readMockPrompts, type TranscriptMes
 import { assertBackendOrigin, localBackendProcess, readBundledBundleEnv, readInstallationCommit } from './desktop-smoke-process.ts'
 import { writeEnvFile, writeMockProviderConfig } from './mock-provider-config.ts'
 import { MOCK_REPLY, startMockServer } from './mock-server.ts'
+import type { NativeWindowsObserver } from './native-windows-observer.ts'
 
 test('a later CI step\'s mock rebinds the dead mock\'s port, so a gateway that outlived it still answers', async (): Promise<void> => {
   // The detached gateway froze `http://127.0.0.1:<port>` at boot; the step that started that mock is gone.
@@ -25,6 +26,85 @@ test('a later CI step\'s mock rebinds the dead mock\'s port, so a gateway that o
   try {
     expect(later.url).toBe(earlier.url)
   } finally { await later.close() }
+})
+
+// Explicit provider collaborators below are synthetic proof-policy contracts, not OS coverage.
+test.each(['child', 'host-ledger', 'host-gateway'] as const)('bundled provider preserves %s origin and incarnation checks', ownership => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'bundled-provider-'))
+  const payload = path.join(home, 'agent-payload')
+  fs.mkdirSync(payload)
+  const executable = path.join(payload, 'python.exe')
+  fs.writeFileSync(executable, '')
+  let parentPid = ownership === 'child' ? 3 : 99
+  let createTime = 1700000000.25
+
+  const provider: NativeWindowsObserver = { scope: 'bundled',
+    topology: () => [{ pid: 7, parentPid }], detail: () => ({ pid: 7, parentPid, executable, createTime }),
+    listeners: () => [7] }
+
+  try {
+    if (ownership === 'host-ledger') {fs.writeFileSync(path.join(home, 'spawn-ledger.json'),
+      JSON.stringify([{ pid: 7, port: 1234, purpose: 'serve', host: '127.0.0.1', create_time: createTime }]))}
+
+    if (ownership === 'host-gateway') {fs.writeFileSync(path.join(home, 'gateway_state.json'),
+      JSON.stringify({ pid: 7, kind: 'hermes-gateway', gateway_state: 'running', start_time: createTime * 100, code_sha: 'a'.repeat(40) }))}
+
+    const backend = localBackendProcess(1234, 3, home, provider)
+    expect(backend).toMatchObject({ pid: 7, parentPid, executable, command: '', ownership })
+    expect(() => assertBackendOrigin(backend, payload, 'bundled')).not.toThrow()
+    expect(() => assertBackendOrigin(backend, payload, 'source')).toThrow('bundled')
+    expect(() => assertBackendOrigin(backend, home, 'bundled')).toThrow('agent-payload')
+
+    if (ownership !== 'child') {
+      createTime += 3600
+      expect(() => localBackendProcess(1234, 3, home, provider)).toThrow('found 0')
+    } else {
+      parentPid = 99
+      expect(() => localBackendProcess(1234, 3, home, provider)).toThrow('found 0')
+    }
+  } finally { fs.rmSync(home, { recursive: true, force: true }) }
+})
+
+test.each(['wrong-owner', 'competing', 'stale', 'closed', 'failure'])('bundled provider rejects %s without native fallback', scenario => {
+  let calls = 0
+
+  const provider: NativeWindowsObserver = { scope: 'bundled',
+    topology: () => [{ pid: 7, parentPid: 3 }, { pid: 8, parentPid: scenario === 'competing' ? 3 : 99 }],
+    detail: pid => {
+      calls++
+
+      return { pid, parentPid: 3, executable: process.execPath,
+        createTime: scenario === 'stale' && calls > 1 ? 1700000001 : 1700000000 }
+    },
+    listeners: () => {
+      if (scenario === 'failure') {throw new Error('Windows observer: unavailable')}
+
+      if (scenario === 'wrong-owner') {return [8]}
+
+      if (scenario === 'competing') {return [7, 8]}
+
+      if (scenario === 'closed' && calls > 0) {return []}
+
+      return [7]
+    } }
+
+  expect(() => localBackendProcess(1234, 3, undefined, provider)).toThrow()
+})
+
+test('bundled provider rejects incarnation reuse between ledger admission and final observation', (): void => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'observer-ledger-race-'))
+  fs.writeFileSync(path.join(home, 'spawn-ledger.json'), JSON.stringify([
+    { pid: 7, port: 1234, purpose: 'serve', host: '127.0.0.1', create_time: 1700000000 },
+  ]))
+  let detailCalls = 0
+
+  const provider: NativeWindowsObserver = { scope: 'bundled', topology: () => [{ pid: 7, parentPid: 99 }],
+    listeners: () => [7], detail: () => ({ pid: 7, parentPid: 99, executable: process.execPath,
+      createTime: ++detailCalls === 1 ? 1700000000 : 1700003600 }) }
+
+  try {
+    expect(() => localBackendProcess(1234, 3, home, provider)).toThrow('Windows observer: stale')
+  } finally { fs.rmSync(home, { recursive: true, force: true }) }
 })
 
 test('one server owns inference and a fresh, per-server prompt witness', async (): Promise<void> => {

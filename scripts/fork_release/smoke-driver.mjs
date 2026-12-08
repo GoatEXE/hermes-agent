@@ -214,7 +214,8 @@ async function runWindowsObserverProbe() {
 // omit hermesHome so neither profile state nor a fabricated ledger is consulted.
 export async function runActualWindowsObserverProbe({ runtime = process, log = console.log,
   loadObserver = () => import('../../tests-js/scripts/desktop-smoke-process.ts'),
-  makeServer = createServer } = {}) {
+  makeServer = createServer, descriptor,
+  loadProvider = () => import('../../tests-js/scripts/native-windows-observer.ts') } = {}) {
   let stage = 'admission'
   let server
   try {
@@ -226,6 +227,7 @@ export async function runActualWindowsObserverProbe({ runtime = process, log = c
     stage = 'library'
     log('fork actual observer: library')
     const { readNativeProcesses, localBackendProcess, processStartTime } = await loadObserver()
+    const observer = descriptor === undefined ? undefined : (await loadProvider()).createNativeWindowsObserver(descriptor)
     stage = 'listen'
     log('fork actual observer: listen')
     server = makeServer()
@@ -233,17 +235,22 @@ export async function runActualWindowsObserverProbe({ runtime = process, log = c
     await once(server, 'listening')
     stage = 'process-table'
     log('fork actual observer: process-table')
-    const own = readNativeProcesses().find(row => row.pid === runtime.pid)
+    const own = (observer ? readNativeProcesses(observer) : readNativeProcesses()).find(row => row.pid === runtime.pid)
     if (!own || own.parentPid !== runtime.ppid) throw new Error('Invalid own process')
     stage = 'creation-time'
     log('fork actual observer: creation-time')
-    const started = processStartTime(runtime.pid)
+    const started = processStartTime(runtime.pid, observer)
     if (!Number.isFinite(started) || started <= 0) throw new Error('Unreadable own creation time')
     stage = 'listener'
     log('fork actual observer: listener')
-    const backend = await localBackendProcess(server.address().port, runtime.ppid)
+    const backend = observer
+      ? await localBackendProcess(server.address().port, runtime.ppid, undefined, observer)
+      : await localBackendProcess(server.address().port, runtime.ppid)
     if (backend.pid !== runtime.pid || backend.parentPid !== runtime.ppid || backend.ownership !== 'child') {
       throw new Error('Invalid own listener')
+    }
+    if (observer && fs.realpathSync(backend.executable) !== fs.realpathSync(runtime.execPath)) {
+      throw new Error('Invalid own executable')
     }
   } catch (error) {
     const kind = error?.code === 'ETIMEDOUT' ? 'timeout' : error?.code === 'ENOENT' ? 'spawn' : 'error'
@@ -265,7 +272,8 @@ async function driverDependencies() {
   const { _electron } = require('@playwright/test')
   const { pickAppWindow } = createRequire(import.meta.url)('../../tests/install/e2e-assets/update-ui.cjs')
   const { localBackendProcess, assertBackendOrigin } = await import('../../tests-js/scripts/desktop-smoke-process.ts')
-  return { _electron, pickAppWindow, localBackendProcess, assertBackendOrigin }
+  const { createNativeWindowsObserver } = await import('../../tests-js/scripts/native-windows-observer.ts')
+  return { _electron, pickAppWindow, localBackendProcess, assertBackendOrigin, createNativeWindowsObserver }
 }
 
 function admitDriver() {
@@ -283,6 +291,11 @@ function admitDriver() {
 export async function runDriver(spec, dependencies, { env = process.env, log = console.log } = {}) {
   const { _electron, pickAppWindow, localBackendProcess, assertBackendOrigin } = dependencies
   let app
+  let observer
+  if (spec.platform === 'win32') {
+    try { observer = dependencies.createNativeWindowsObserver(spec.observer) }
+    catch { throw new Error('Windows observer configuration failed') }
+  }
   prepareFreshProfile(spec)
   const beforeLaunch = { ...env }
   log(environmentDiagnostic('node-before-launch', env))
@@ -310,7 +323,9 @@ export async function runDriver(spec, dependencies, { env = process.env, log = c
     log(environmentDiagnostic('node-before-observer', env, beforeLaunch))
     let observerPhase = 'listener'
     try {
-      const backend = localBackendProcess(Number(base.port), native.pid, spec.hermesHome)
+      const backend = observer
+        ? localBackendProcess(Number(base.port), native.pid, spec.hermesHome, observer)
+        : localBackendProcess(Number(base.port), native.pid, spec.hermesHome)
       observerPhase = 'origin-check'
       assertBackendOrigin(backend, spec.payloadRoot, 'bundled', { appReportedRoot: identity.hermesRoot, installedCommit: spec.commit })
     } catch (error) {
@@ -338,7 +353,18 @@ export async function runDriver(spec, dependencies, { env = process.env, log = c
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
   try {
     if (process.argv[2] === '--actual-observer-probe') {
-      await runActualWindowsObserverProbe()
+      let descriptor
+      if (process.argv[3]) {
+        if (process.platform !== 'win32' || process.arch !== 'x64' ||
+            process.env.GITHUB_ACTIONS !== 'true' || process.env.RUNNER_ENVIRONMENT !== 'github-hosted') {
+          throw new Error('Actual observer probe failed (admission; error)')
+        }
+        try {
+          if (fs.statSync(process.argv[3]).size > 65536) throw new Error('bounds')
+          descriptor = JSON.parse(fs.readFileSync(process.argv[3], 'utf8'))
+        } catch { throw new Error('Windows observer descriptor invalid') }
+      }
+      await runActualWindowsObserverProbe({ descriptor })
     } else {
       admitDriver()
       if (process.argv[2] === '--observer-probe') {

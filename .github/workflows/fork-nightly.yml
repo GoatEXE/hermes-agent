@@ -99,6 +99,7 @@ jobs:
             tests/agent/project_commands \
             tests/hermes_cli/test_local_runtime_processes.py \
             tests/hermes_cli/test_plugin_project_commands.py \
+            tests/install/test_windows_native_observer.py \
             tests/scripts/fork_release \
             --file-retries 0 -- -m 'not live' -q \
             2>&1 | tee "$RUNNER_TEMP/nightly-logs/native-tests.log"

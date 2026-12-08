@@ -9,6 +9,8 @@ import { parseSpawnLedger, SPAWN_LEDGER_FILENAME } from '../../apps/desktop/elec
 import { resolveDesktopHermesHome } from '../../apps/desktop/electron/data-paths.mjs'
 import { within } from '../../tests/install/e2e-assets/smoke-env.mjs'
 
+import type { NativeWindowsObserver } from './native-windows-observer.ts'
+
 export interface NativeProcess {
   pid: number
   parentPid: number
@@ -26,6 +28,8 @@ export interface NativeProcess {
 /** The identified listener, with how it was tied to this app (ancestry, this home's ledger,
  * or the canonical gateway this home's `gateway_state.json` names). */
 export interface BackendProcess extends NativeProcess {
+  /** Explicit provider deliberately collects no source command/environment evidence. */
+  observerScope?: 'bundled'
   ownership: 'child' | 'host-ledger' | 'host-gateway'
   /** For a canonical gateway: the commit it stamped into its own `gateway_state.json` (`code_sha`). */
   codeSha?: string
@@ -119,7 +123,9 @@ const windowsProcesses = z.array(z.object({
   ProcessId: z.number(), ParentProcessId: z.number(), ExecutablePath: z.string().nullable(), CommandLine: z.string().nullable(),
 }))
 
-export function readNativeProcesses(): NativeProcess[] {
+export function readNativeProcesses(observer?: NativeWindowsObserver): NativeProcess[] {
+  if (observer) {return observer.topology().map(row => ({ ...row, executable: '', command: '' }))}
+
   if (process.platform === 'win32') {
     const rows = windowsProcesses.parse(JSON.parse(nativeText('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command',
       '[Console]::OutputEncoding = [Text.UTF8Encoding]::new(); ConvertTo-Json -Compress -InputObject @(Get-CimInstance Win32_Process | Select-Object ProcessId,ParentProcessId,ExecutablePath,CommandLine)'])))
@@ -183,7 +189,9 @@ function linuxListeningPid(port: number, candidates: NativeProcess[]): number[] 
 }
 
 /** Epoch seconds a live process started (psutil's `create_time` basis), or null when unreadable. */
-export function processStartTime(pid: number): number | null {
+export function processStartTime(pid: number, observer?: NativeWindowsObserver): number | null {
+  if (observer) {return observer.detail(pid).createTime}
+
   try {
     if (process.platform === 'linux') {
       // psutil: boot time + field 22 (starttime, clock ticks), read after the `(comm)` field.
@@ -223,12 +231,12 @@ const gatewayStateSchema = z.object({
 /** Whether `pid` is still the incarnation `gateway.status._get_process_start_time` recorded:
  * raw `/proc/<pid>/stat` start ticks on Linux, psutil centiseconds elsewhere. An unrecorded
  * start time carries only its PID, as in the product's `_start_times_conflict`. */
-function gatewayIncarnationMatches(pid: number, recorded: number | null | undefined): boolean {
+function gatewayIncarnationMatches(pid: number, recorded: number | null | undefined, observer?: NativeWindowsObserver): boolean {
   if (recorded === null || recorded === undefined) {
     return true
   }
 
-  if (process.platform === 'linux') {
+  if (!observer && process.platform === 'linux') {
     try {
       return Number(fs.readFileSync(`/proc/${pid}/stat`, 'utf8').split(')').pop()!.trim().split(/\s+/)[19]) === recorded
     } catch {
@@ -236,7 +244,7 @@ function gatewayIncarnationMatches(pid: number, recorded: number | null | undefi
     }
   }
 
-  const started = processStartTime(pid)
+  const started = processStartTime(pid, observer)
 
   return started !== null && Math.abs(started - recorded / 100) < 2
 }
@@ -244,27 +252,76 @@ function gatewayIncarnationMatches(pid: number, recorded: number | null | undefi
 /** The running canonical gateway (`hermes gateway run`) recorded for `homes`. Desktop reaches a
  * local backend through `hermes gateway ensure`, which attaches to that daemon or starts it
  * detached, so it is neither an Electron descendant nor a `serve` spawn-ledger record. */
-function canonicalGateways(homes: string[], processes: NativeProcess[]): Map<number, string | undefined> {
+function canonicalGateways(homes: string[], processes: NativeProcess[], observer?: NativeWindowsObserver): Map<number, string | undefined> {
   return new Map([...new Set(homes)].flatMap((home: string): Array<[number, string | undefined]> => {
     try {
       const state = gatewayStateSchema.parse(JSON.parse(
         fs.readFileSync(path.join(home, 'gateway_state.json'), 'utf8').replace(/^\uFEFF/, '')))
 
       const live = state.gateway_state === 'running' && processes.some(candidate => candidate.pid === state.pid)
-        && gatewayIncarnationMatches(state.pid, state.start_time)
+        && gatewayIncarnationMatches(state.pid, state.start_time, observer)
 
       return live ? [[state.pid, state.code_sha ?? undefined]] : []
     } catch { return [] /* Missing/unreadable state provides no attachment evidence. */ }
   }))
 }
 
+function listeningPids(port: number, candidates: NativeProcess[], observer?: NativeWindowsObserver): number[] {
+  let pids: number[]
+
+  if (observer) {
+    pids = observer.listeners(port)
+  } else if (process.platform === 'win32') {
+    pids = z.array(z.number()).parse(JSON.parse(nativeText('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command',
+      `ConvertTo-Json -Compress -InputObject @((Get-NetTCPConnection -State Listen -LocalPort ${port} -ErrorAction Stop).OwningProcess | Sort-Object -Unique)`])))
+  } else if (process.platform === 'darwin') {
+    pids = nativeText('/usr/sbin/lsof', ['-nP', `-iTCP:${port}`, '-sTCP:LISTEN', '-Fp']).split('\n')
+      .filter((line: string): boolean => /^p\d+$/.test(line)).map((line: string): number => Number(line.slice(1)))
+  } else {
+    pids = linuxListeningPid(port, candidates)
+  }
+
+  return pids
+}
+
+function trackIncarnations(observer: NativeWindowsObserver): NativeWindowsObserver {
+  const seen = new Map<number, number>()
+
+  return { ...observer, detail: pid => {
+    const result = observer.detail(pid)
+    const previous = seen.get(pid)
+
+    if (previous !== undefined && previous !== result.createTime) {throw new Error('Windows observer: stale')}
+    seen.set(pid, result.createTime)
+
+    return result
+  } }
+}
+
+function revalidateObservedBackend(backend: BackendProcess, pids: number[], port: number, observer: NativeWindowsObserver): void {
+  const selected = observer.detail(backend.pid)
+  const owners = observer.listeners(port)
+  const fresh = observer.detail(backend.pid)
+
+  if (selected.parentPid !== backend.parentPid || fresh.parentPid !== selected.parentPid
+      || fresh.createTime !== selected.createTime || fresh.executable !== selected.executable
+      || !owners.includes(backend.pid) || owners.length !== pids.length
+      || owners.some(pid => !pids.includes(pid))) {
+    throw new Error('Windows observer: stale')
+  }
+
+  backend.executable = selected.executable
+  backend.observerScope = observer.scope
+}
+
 /** Identify the actual listener, not a healthy helper or a command recorded before spawn. */
-export function localBackendProcess(port: number, electronPid: number, hermesHome?: string): BackendProcess {
+export function localBackendProcess(port: number, electronPid: number, hermesHome?: string, observer?: NativeWindowsObserver): BackendProcess {
   if (!Number.isInteger(port) || port <= 0 || port > 65535) {
     throw new Error('Invalid backend port')
   }
 
-  const processes = readNativeProcesses()
+  observer = observer ? trackIncarnations(observer) : undefined
+  const processes = readNativeProcesses(observer)
   const children = descendants(processes, electronPid)
   // An update can automatically reopen the app before this smoke starts. The
   // new window legitimately attaches to that host backend instead of spawning
@@ -279,7 +336,7 @@ export function localBackendProcess(port: number, electronPid: number, hermesHom
     // where a `<root>/profiles/<name>` home resolves to `<root>`).
     const ledgerRoot = resolveDesktopHermesHome({ home: os.homedir(), env: { HERMES_HOME: hermesHome } })
     // A named profile is served by the root's multiplexer; a standalone one by its own gateway.
-    gateways = canonicalGateways([hermesHome, ledgerRoot], processes)
+    gateways = canonicalGateways([hermesHome, ledgerRoot], processes, observer)
 
     try {
       registered = parseSpawnLedger(fs.readFileSync(path.join(ledgerRoot, SPAWN_LEDGER_FILENAME), 'utf8'))
@@ -292,7 +349,7 @@ export function localBackendProcess(port: number, electronPid: number, hermesHom
             return true
           }
 
-          const started = processStartTime(record.pid)
+          const started = processStartTime(record.pid, observer)
 
           return started !== null && Math.abs(started - record.createTime) < 2
         })
@@ -303,17 +360,7 @@ export function localBackendProcess(port: number, electronPid: number, hermesHom
   const candidates = processes.filter(candidate => children.includes(candidate) || registered.includes(candidate.pid)
     || gateways.has(candidate.pid))
 
-  let pids: number[]
-
-  if (process.platform === 'win32') {
-    pids = z.array(z.number()).parse(JSON.parse(nativeText('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command',
-      `ConvertTo-Json -Compress -InputObject @((Get-NetTCPConnection -State Listen -LocalPort ${port} -ErrorAction Stop).OwningProcess | Sort-Object -Unique)`])))
-  } else if (process.platform === 'darwin') {
-    pids = nativeText('/usr/sbin/lsof', ['-nP', `-iTCP:${port}`, '-sTCP:LISTEN', '-Fp']).split('\n')
-      .filter((line: string): boolean => /^p\d+$/.test(line)).map((line: string): number => Number(line.slice(1)))
-  } else {
-    pids = linuxListeningPid(port, candidates)
-  }
+  const pids = listeningPids(port, candidates, observer)
 
   const matches = candidates.filter((child: NativeProcess): boolean => pids.includes(child.pid))
 
@@ -328,7 +375,9 @@ export function localBackendProcess(port: number, electronPid: number, hermesHom
     backend.codeSha = gateways.get(backend.pid)
   }
 
-  if (process.platform === 'linux') {
+  if (observer) {
+    revalidateObservedBackend(backend, pids, port, observer)
+  } else if (process.platform === 'linux') {
     backend.executable = fs.readlinkSync(`/proc/${backend.pid}/exe`)
     backend.cwd = fs.readlinkSync(`/proc/${backend.pid}/cwd`)
     backend.command = fs.readFileSync(`/proc/${backend.pid}/cmdline`, 'utf8').split('\0').filter(Boolean).map((arg: string): string => JSON.stringify(arg)).join(' ')
@@ -374,8 +423,16 @@ function appVouchesForBackend(backend: BackendProcess, evidence: OriginEvidence,
   return backend.ownership === 'child'
 }
 
+function assertObserverOrigin(backend: BackendProcess, origin: 'source' | 'bundled'): void {
+  if (backend.observerScope === 'bundled' && origin !== 'bundled') {
+    throw new Error('Windows observer supports bundled origin only')
+  }
+}
+
 export function assertBackendOrigin(backend: BackendProcess, root: string, origin: 'source' | 'bundled',
   evidence: OriginEvidence = {}): void {
+  assertObserverOrigin(backend, origin)
+
   if (origin === 'bundled') {
     if (path.basename(root) !== 'agent-payload' || !within(root, backend.executable)) {
       throw new Error('Bundled backend listener is not running the installed agent-payload interpreter')

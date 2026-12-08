@@ -15,6 +15,12 @@ on:
         type: choice
         options: [packages, observer]
         default: packages
+      observer_target:
+        description: Windows observer transport (ignored in package mode)
+        required: true
+        type: choice
+        options: [powershell, psutil]
+        default: powershell
       package_target:
         description: Package formats to rehearse (ignored in observer mode)
         required: true
@@ -59,12 +65,33 @@ jobs:
       version: ${{ steps.validate.outputs.version }}
       prefix: ${{ steps.identity.outputs.prefix }}
       package-matrix: ${{ steps.packages.outputs.matrix }}
+      observer-matrix: ${{ steps.observers.outputs.matrix }}
     steps:
       - name: Isolate state before Python or project imports
         run: |
           set -euo pipefail
           printf 'HERMES_HOME=%s/probe-home\nHERMES_RUNTIME_DIR=%s/probe-runtime\n' \
             "$RUNNER_TEMP" "$RUNNER_TEMP" >> "$GITHUB_ENV"
+      - name: Select bounded observer matrix
+        id: observers
+        env:
+          OBSERVER_TARGET: ${{ inputs.observer_target }}
+        run: |
+          set -euo pipefail
+          python3 -S - <<'PY'
+          import json
+          import os
+
+          target = os.environ['OBSERVER_TARGET']
+          if target not in {'powershell', 'psutil'}:
+              raise SystemExit('Invalid observer target')
+          implementations = ['psutil'] if target == 'psutil' else ['phased', 'production-library']
+          rows = [{'observer': implementation, 'environment': environment}
+                  for implementation in implementations
+                  for environment in ('inherited', 'minimal', 'restored-module-path')]
+          with open(os.environ['GITHUB_OUTPUT'], 'a', encoding='utf-8') as output:
+              output.write('matrix=' + json.dumps({'include': rows}, separators=(',', ':')) + '\n')
+          PY
       - name: Select bounded package matrix
         id: packages
         env:
@@ -191,9 +218,7 @@ jobs:
     needs: source
     strategy:
       fail-fast: false
-      matrix:
-        environment: [inherited, minimal, restored-module-path]
-        observer: [phased, production-library]
+      matrix: ${{ fromJSON(needs.source.outputs.observer-matrix) }}
     name: Windows observer diagnostics (${{ matrix.observer }} / ${{ matrix.environment }})
     runs-on: windows-2025
     timeout-minutes: 15
@@ -224,9 +249,11 @@ jobs:
           import os
           from pathlib import Path
           import subprocess
+          import shutil
           from hermes_platform.resolver import locate_command
           from scripts.fork_release.smoke import (
               child_environment, observer_environment, read_windows_folders, record_environment_diagnostics,
+              windows_observer_descriptor, write_observer_descriptor,
           )
 
           inherited = dict(os.environ)
@@ -238,16 +265,31 @@ jobs:
           # The inherited control keeps child_environment's exact dict/spelling;
           # only minimal/restored strip keys, and only restored inserts canonical case.
           env = observer_environment(env, inherited, mode)
-          flags = {'phased': '--observer-probe', 'production-library': '--actual-observer-probe'}
+          flags = {'phased': '--observer-probe', 'production-library': '--actual-observer-probe',
+                   'psutil': '--actual-observer-probe'}
           observer = inherited['OBSERVER_IMPLEMENTATION']
           if observer not in flags:
               raise SystemExit('Unexpected observer implementation')
           driver = Path.cwd() / 'scripts/fork_release/smoke-driver.mjs'
+          node = locate_command('node').command
+          extra = []
+          if observer == 'psutil':
+              descriptor = work / 'observer-descriptor.json'
+              write_observer_descriptor(descriptor, windows_observer_descriptor())
+              extra = [str(descriptor)]
+              # Only observer children lose PowerShell. Known-folder preflight above
+              # still executes the real system PowerShell with its original controls.
+              observer_path = work / 'no-powershell'
+              observer_path.mkdir()
+              env = {key: value for key, value in env.items() if key.upper() != 'PATH'}
+              env['PATH'] = str(observer_path)
+              if shutil.which('powershell.exe', path=env['PATH']):
+                  raise SystemExit('Observer PowerShell-unavailable control failed')
           with (Path(inherited['RUNNER_TEMP']) / 'observer.log').open('x', encoding='utf-8') as log:
               record_environment_diagnostics(inherited, env, stream=log)
               print('Running diagnostic-only Windows observer: ' + observer + ' / ' + mode, flush=True)
               try:
-                  result = subprocess.run([*locate_command('node').command, str(driver), flags[observer]],
+                  result = subprocess.run([*node, str(driver), flags[observer], *extra],
                                           cwd=work, env=env, stdin=subprocess.DEVNULL,
                                           stdout=log, stderr=subprocess.STDOUT, check=False, timeout=120)
               except subprocess.TimeoutExpired:

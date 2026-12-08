@@ -10,6 +10,7 @@ import vm from 'node:vm'
 
 import { afterEach, beforeAll, describe, expect, it } from 'vitest'
 import { WebSocketServer } from 'ws'
+import yaml from 'js-yaml'
 
 import * as smokeDriver from '../../../scripts/fork_release/smoke-driver.mjs'
 
@@ -349,6 +350,14 @@ describe('actual shared Windows observer diagnostic (synthetic contracts, not na
     expect(logs.at(-1)).toBe('fork actual observer: complete (diagnostic only)')
   })
 
+  it('admits the host before reading an observer descriptor', () => {
+    const result = spawnSync(process.execPath, [driver, '--actual-observer-probe', path.join(tempDirectory(), 'private-absent.json')], {
+      env: { ...process.env, GITHUB_ACTIONS: 'false', RUNNER_ENVIRONMENT: 'github-hosted' },
+      encoding: 'utf8', timeout: 30_000 })
+    expect(result.status).toBe(1)
+    expect(result.stderr.trim()).toBe('fork native driver: Actual observer probe failed (admission; error)')
+  })
+
   it('routes the actual diagnostic CLI flag without reading an app spec', () => {
     const result = spawnSync(process.execPath, [driver, '--actual-observer-probe'], {
       env: { ...process.env, GITHUB_ACTIONS: 'false', RUNNER_ENVIRONMENT: 'github-hosted' },
@@ -359,6 +368,28 @@ describe('actual shared Windows observer diagnostic (synthetic contracts, not na
 })
 
 describe('module path diagnostics (synthetic contracts)', () => {
+  it('threads an explicit bundled provider through the actual shared diagnostic without a home', async () => {
+    const descriptor = { scope: 'bundled', python: 'private-python', sitePackages: 'private-site' }
+    const provider = { scope: 'bundled' }
+    let checked = 0
+    const logs = []
+    await smokeDriver.runActualWindowsObserverProbe({ descriptor,
+      runtime: { platform: 'win32', arch: 'x64', pid: process.pid, ppid: process.ppid, execPath: process.execPath,
+        env: { GITHUB_ACTIONS: 'true', RUNNER_ENVIRONMENT: 'github-hosted' } }, log: text => logs.push(text),
+      loadProvider: async () => ({ createNativeWindowsObserver(input) { expect(input).toBe(descriptor); return provider } }),
+      loadObserver: async () => ({
+        readNativeProcesses(input) { expect(input).toBe(provider); checked++; return [{ pid: process.pid, parentPid: process.ppid }] },
+        processStartTime(pid, input) { expect(input).toBe(provider); checked++; return 1700000000 },
+        localBackendProcess(port, ppid, home, input) {
+          expect(input).toBe(provider); expect(home).toBeUndefined(); checked++
+          return { pid: process.pid, parentPid: process.ppid, executable: process.execPath, ownership: 'child' }
+        }
+      }) })
+    expect(checked).toBe(3)
+    expect(logs.at(-1)).toContain('complete')
+    expect(logs.join('\n')).not.toContain('private')
+  })
+
   it.each([
     [{}, 'absent', false, false], [{ PSModulePath: 'private-value' }, 'canonical', true, true],
     [{ PSMODULEPATH: 'private-value' }, 'uppercase', true, true], [{ psmodulepath: '' }, 'lowercase', true, false],
@@ -378,6 +409,7 @@ describe('installed driver observer boundary (synthetic contracts, not native pr
   ])('measures %s environment at both boundaries and fails closed without native error data', async (change, casing, SAME_KEYS, SAME_VALUES) => {
     const work = tempDirectory()
     const spec = { platform: 'win32', arch: 'x64', commit: 'a'.repeat(40), work,
+      observer: { scope: 'bundled', python: 'private-python', sitePackages: 'private-site' },
       appName: 'Synthetic', version: '1.2.3-nightly.1', updateMechanism: 'external',
       proof: path.join(work, 'no-proof.json') }
     for (const key of ['exe', 'resources', 'osHome', 'payloadRoot']) {
@@ -393,7 +425,9 @@ describe('installed driver observer boundary (synthetic contracts, not native pr
     let closed = 0, observed = 0, origin = 0
     const nativeError = Object.assign(new Error('private argv stderr process-table auth path'),
       { code: change === 'unknown-error' ? 'private-code' : 'ETIMEDOUT' })
+    const provider = { scope: 'bundled' }
     const dependencies = {
+      createNativeWindowsObserver(descriptor) { expect(descriptor).toBe(spec.observer); return provider },
       _electron: { async launch(options) {
         expect(logs.map(JSON.parse)).toEqual([{ environmentPhase: 'node-before-launch',
           casing: 'uppercase', PRESENT: true, NONEMPTY: true }])
@@ -410,7 +444,7 @@ describe('installed driver observer boundary (synthetic contracts, not native pr
       },
       localBackendProcess(...args) {
         observed++
-        expect(args).toEqual([43123, process.pid, spec.hermesHome])
+        expect(args).toEqual([43123, process.pid, spec.hermesHome, provider])
         expect(JSON.parse(logs.at(-1))).toEqual({ environmentPhase: 'node-before-observer',
           casing, PRESENT: change !== 'missing', NONEMPTY: change !== 'missing', SAME_KEYS, SAME_VALUES })
         if (change !== 'origin') throw nativeError
@@ -430,6 +464,27 @@ describe('installed driver observer boundary (synthetic contracts, not native pr
     expect([closed, observed, origin]).toEqual([1, 1, change === 'origin' ? 1 : 0])
     expect(fs.existsSync(spec.proof)).toBe(false)
     expect(logs.join('\n')).not.toMatch(/private|argv|auth|path/i)
+  })
+})
+
+describe('observer workflow selection contracts', () => {
+  it.each(['powershell', 'psutil', 'private-invalid'])('executes bounded selector for %s', target => {
+    const workflow = yaml.load(fs.readFileSync(new URL('../../../.github/workflows/fork-acceptance-probe.yml', import.meta.url), 'utf8'))
+    const step = workflow.jobs.source.steps.find(item => item.id === 'observers')
+    expect(step).toBeDefined()
+    const output = path.join(tempDirectory(), 'output')
+    const result = spawnSync('bash', ['-c', step.run], { encoding: 'utf8', timeout: 30_000,
+      env: { ...process.env, OBSERVER_TARGET: target, GITHUB_OUTPUT: output } })
+    if (target === 'private-invalid') {
+      expect(result.status).not.toBe(0)
+      expect(fs.existsSync(output)).toBe(false)
+    } else {
+      expect(result.status).toBe(0)
+      const matrix = JSON.parse(fs.readFileSync(output, 'utf8').trim().slice('matrix='.length))
+      expect(matrix.include).toHaveLength(target === 'psutil' ? 3 : 6)
+      expect(new Set(matrix.include.map(row => row.environment))).toEqual(new Set(['inherited', 'minimal', 'restored-module-path']))
+      expect(new Set(matrix.include.map(row => row.observer))).toEqual(new Set(target === 'psutil' ? ['psutil'] : ['phased', 'production-library']))
+    }
   })
 })
 

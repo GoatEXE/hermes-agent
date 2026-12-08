@@ -223,6 +223,37 @@ def test_environment_comparison_distinguishes_case_from_private_value(capsys):
     assert "private" not in json.dumps(child)
 
 
+def test_windows_observer_descriptor_admits_only_actual_harness_python_and_psutil():
+    import psutil
+    descriptor = smoke.windows_observer_descriptor()
+    assert descriptor == {"scope": "bundled", "python": str(Path(sys.executable).resolve()),
+                          "sitePackages": str(Path(psutil.__file__).resolve().parent.parent)}
+    assert Path(psutil._psplatform.cext.__file__).resolve().is_relative_to(Path(descriptor["sitePackages"]) / "psutil")
+
+
+def test_windows_os_observer_preflight_precedes_install(synthetic_install, monkeypatch):
+    request, _, _ = synthetic_install
+    request = replace(request, platform="win32")
+    folders = smoke.NativeFolders(request.work.parent, request.work.parent / "local", request.work.parent / "roaming")
+    monkeypatch.setattr(smoke, "read_windows_folders", lambda: folders)
+    descriptor = {"scope": "bundled", "python": "private-python", "sitePackages": "private-site"}
+    monkeypatch.setattr(smoke, "windows_observer_descriptor", lambda: descriptor)
+    calls = []
+    def native(argv, env, work, **kwargs):
+        calls.append(argv)
+        if "--actual-observer-probe" in argv:
+            assert json.loads(Path(argv[-1]).read_text()) == descriptor
+            raise ValueError("safe-observer-stop")
+    def install(*args):
+        pytest.fail("installation must not run before OS observer succeeds")
+    monkeypatch.setattr(smoke, "run_native", native)
+    monkeypatch.setattr(smoke, "install_package", install)
+    with pytest.raises(ValueError, match="safe-observer-stop"):
+        smoke.execute_smoke(request, "x64", "explicit-node")
+    assert calls[0][-1] == "--preflight"
+    assert calls[1][-2] == "--actual-observer-probe"
+
+
 def test_nsis_command_has_unquoted_absolute_destination_last():
     command = smoke.nsis_command(r"C:\downloads\Preview Setup.exe", r"C:\smoke root\install")
     assert command == '\"C:\\downloads\\Preview Setup.exe\" /S /D=C:\\smoke root\\install'

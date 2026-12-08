@@ -502,6 +502,30 @@ def require_fresh_profile(hermes_home: Path, user_data: Path) -> None:
         raise ValueError("smoke requires a fresh VM per format; refusing preexisting fork profile/userData")
 
 
+def windows_observer_descriptor() -> dict[str, str]:
+    """Admit the already-running harness ABI and its installed native dependency."""
+    try:
+        import psutil
+        from psutil import _psplatform
+
+        python = Path(sys.executable).resolve(strict=True)
+        module = Path(psutil.__file__).resolve(strict=True)
+        site = module.parent.parent
+        extension = Path(_psplatform.cext.__file__).resolve(strict=True)
+        if (not python.is_file() or module.parent.name != "psutil"
+                or not extension.is_file() or not extension.is_relative_to(site / "psutil")):
+            raise ValueError("origin")
+        return {"scope": "bundled", "python": str(python), "sitePackages": str(site)}
+    except (ImportError, OSError, ValueError, TypeError):
+        raise ValueError("Windows observer runtime admission failed") from None
+
+
+def write_observer_descriptor(path: Path, descriptor: dict[str, str]) -> None:
+    descriptor_fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    with os.fdopen(descriptor_fd, "w", encoding="utf-8") as stream:
+        json.dump(descriptor, stream)
+
+
 def execute_smoke(request: SmokeRequest, arch: str, node: str) -> None:
     # Dependency/preflight failure occurs before installation and emits no receipt.
     driver = Path(__file__).with_name("smoke-driver.mjs")
@@ -520,6 +544,12 @@ def execute_smoke(request: SmokeRequest, arch: str, node: str) -> None:
     for name in work_directories:
         Path(env[name]).mkdir(parents=True, exist_ok=True)
     run_native([node, str(driver), "--preflight"], env, request.work)
+    observer = None
+    if request.platform == "win32":
+        observer = windows_observer_descriptor()
+        descriptor_path = request.work / "observer-descriptor.json"
+        write_observer_descriptor(descriptor_path, observer)
+        run_native([node, str(driver), "--actual-observer-probe", str(descriptor_path)], env, request.work, timeout=120)
     artifact_sha256 = sha256_file(request.artifact)
     install = install_package(request, env)
     exe, resources = discover_install(install, request.config, request.platform)
@@ -537,6 +567,8 @@ def execute_smoke(request: SmokeRequest, arch: str, node: str) -> None:
             "userData": str(user_data),
             "nonce": nonce, "proof": str(proof_path), "appName": request.config["identity"]["displayName"],
             "version": stamp["displayVersion"], "updateMechanism": stamp["updateMechanism"]}
+    if observer is not None:
+        spec["observer"] = observer
     spec_path = request.work / "driver-spec.json"
     spec_path.write_text(json.dumps(spec), encoding="utf-8")
     run_native([node, str(driver), str(spec_path)], env, request.work, timeout=420)

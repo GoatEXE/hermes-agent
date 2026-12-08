@@ -190,6 +190,53 @@ async function runWindowsObserverProbe() {
   }
 }
 
+// Diagnostic only: import the consumer's exact library calls, preserving their
+// own command deadlines. This Node listener is a real child of process.ppid;
+// omit hermesHome so neither profile state nor a fabricated ledger is consulted.
+export async function runActualWindowsObserverProbe({ runtime = process, log = console.log,
+  loadObserver = () => import('../../tests-js/scripts/desktop-smoke-process.ts'),
+  makeServer = createServer } = {}) {
+  let stage = 'admission'
+  let server
+  try {
+    if (runtime.platform !== 'win32' || runtime.arch !== 'x64' ||
+        runtime.env.GITHUB_ACTIONS !== 'true' || runtime.env.RUNNER_ENVIRONMENT !== 'github-hosted') {
+      throw new Error('Unadmitted observer host')
+    }
+    log(`fork actual observer: modulepath PRESENT=${Object.keys(runtime.env).some(key => key.toUpperCase() === 'PSMODULEPATH')}`)
+    stage = 'library'
+    log('fork actual observer: library')
+    const { readNativeProcesses, localBackendProcess } = await loadObserver()
+    stage = 'listen'
+    log('fork actual observer: listen')
+    server = makeServer()
+    server.listen(0, '127.0.0.1')
+    await once(server, 'listening')
+    stage = 'process-table'
+    log('fork actual observer: process-table')
+    const own = readNativeProcesses().find(row => row.pid === runtime.pid)
+    if (!own || own.parentPid !== runtime.ppid) throw new Error('Invalid own process')
+    stage = 'listener'
+    log('fork actual observer: listener')
+    const backend = await localBackendProcess(server.address().port, runtime.ppid)
+    if (backend.pid !== runtime.pid || backend.parentPid !== runtime.ppid || backend.ownership !== 'child') {
+      throw new Error('Invalid own listener')
+    }
+  } catch (error) {
+    const kind = error?.code === 'ETIMEDOUT' ? 'timeout' : error?.code === 'ENOENT' ? 'spawn' : 'error'
+    throw new Error(`Actual observer probe failed (${stage}; ${kind})`)
+  } finally {
+    if (server?.listening) {
+      try {
+        await new Promise((resolve, reject) => server.close(error => error ? reject(error) : resolve()))
+      } catch {
+        throw new Error('Actual observer probe failed (cleanup; error)')
+      }
+    }
+  }
+  log('fork actual observer: complete (diagnostic only)')
+}
+
 async function driverDependencies() {
   const require = createRequire(new URL('../../tests-js/package.json', import.meta.url))
   const { _electron } = require('@playwright/test')
@@ -256,15 +303,19 @@ async function runDriver(spec, dependencies) {
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
   try {
-    admitDriver()
-    if (process.argv[2] === '--observer-probe') {
-      await runWindowsObserverProbe()
+    if (process.argv[2] === '--actual-observer-probe') {
+      await runActualWindowsObserverProbe()
     } else {
-      const dependencies = await driverDependencies()
-      if (process.argv[2] !== '--preflight') {
-        const spec = JSON.parse(fs.readFileSync(process.argv[2], 'utf8'))
-        if (spec.platform !== process.platform || spec.arch !== process.arch) throw new Error('Native driver target differs')
-        await runDriver(spec, dependencies)
+      admitDriver()
+      if (process.argv[2] === '--observer-probe') {
+        await runWindowsObserverProbe()
+      } else {
+        const dependencies = await driverDependencies()
+        if (process.argv[2] !== '--preflight') {
+          const spec = JSON.parse(fs.readFileSync(process.argv[2], 'utf8'))
+          if (spec.platform !== process.platform || spec.arch !== process.arch) throw new Error('Native driver target differs')
+          await runDriver(spec, dependencies)
+        }
       }
     }
   } catch (error) {

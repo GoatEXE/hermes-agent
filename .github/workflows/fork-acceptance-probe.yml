@@ -162,11 +162,13 @@ jobs:
       fail-fast: false
       matrix:
         environment: [minimal, restored-module-path]
-    name: Windows observer diagnostics (${{ matrix.environment }})
+        observer: [phased, production-library]
+    name: Windows observer diagnostics (${{ matrix.observer }} / ${{ matrix.environment }})
     runs-on: windows-2025
     timeout-minutes: 15
     env:
       OBSERVER_ENVIRONMENT: ${{ matrix.environment }}
+      OBSERVER_IMPLEMENTATION: ${{ matrix.observer }}
     steps:
       - name: Isolate state before Python or project imports
         run: |
@@ -180,7 +182,11 @@ jobs:
         with:
           toolchain: all
           extras: '["keychain"]'
-      - name: Probe actual OS query phases without installing or launching Electron
+      - name: Prepare locked existing tests-js driver dependencies
+        run: |
+          set -euo pipefail
+          node scripts/build/node-deps.mjs --source "$PWD" --workspace tests-js
+      - name: Probe Windows observers without installing or launching Electron
         run: |
           set -euo pipefail
           python - <<'PY'
@@ -195,6 +201,9 @@ jobs:
           work.mkdir(exist_ok=False)
           (work / 'tmp').mkdir()
           env = child_environment(inherited, work, native_folders=read_windows_folders())
+          # The child allowlist now preserves this key. Remove every spelling
+          # before either leg, so minimal is truly stripped on fresh runners.
+          env = {key: value for key, value in env.items() if key.upper() != 'PSMODULEPATH'}
           mode = inherited['OBSERVER_ENVIRONMENT']
           if mode == 'restored-module-path':
               module_path = next((value for key, value in inherited.items() if key.upper() == 'PSMODULEPATH'), None)
@@ -203,11 +212,15 @@ jobs:
               env['PSModulePath'] = module_path
           elif mode != 'minimal':
               raise SystemExit('Unexpected observer environment mode')
+          flags = {'phased': '--observer-probe', 'production-library': '--actual-observer-probe'}
+          observer = inherited['OBSERVER_IMPLEMENTATION']
+          if observer not in flags:
+              raise SystemExit('Unexpected observer implementation')
           driver = Path.cwd() / 'scripts/fork_release/smoke-driver.mjs'
           with (Path(inherited['RUNNER_TEMP']) / 'observer.log').open('xb') as log:
-              print('Running fixed-phase Windows observer diagnostics: ' + mode, flush=True)
+              print('Running diagnostic-only Windows observer: ' + observer + ' / ' + mode, flush=True)
               try:
-                  result = subprocess.run([*locate_command('node').command, str(driver), '--observer-probe'],
+                  result = subprocess.run([*locate_command('node').command, str(driver), flags[observer]],
                                           cwd=work, env=env, stdin=subprocess.DEVNULL,
                                           stdout=log, stderr=subprocess.STDOUT, check=False, timeout=120)
               except subprocess.TimeoutExpired:
@@ -218,7 +231,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
-          name: fork-observer-${{ github.run_id }}-${{ matrix.environment }}
+          name: fork-observer-${{ github.run_id }}-${{ matrix.observer }}-${{ matrix.environment }}
           path: ${{ runner.temp }}/observer.log
           if-no-files-found: warn
           retention-days: 14

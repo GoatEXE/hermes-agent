@@ -204,6 +204,136 @@ describe('fork Windows observer diagnostic (synthetic contracts, not native proo
   })
 })
 
+describe('actual shared Windows observer diagnostic (synthetic contracts, not native proof)', () => {
+  const runtime = () => ({ platform: 'win32', arch: 'x64', pid: process.pid, ppid: process.ppid,
+    env: { GITHUB_ACTIONS: 'true', RUNNER_ENVIRONMENT: 'github-hosted', pSmOdUlEpAtH: 'private-module-path' } })
+
+  it('calls the shared observer against its real loopback listener using parent ancestry only', async () => {
+    const { createConnection } = await import('node:net')
+    let port, read = 0, matched = 0
+    const logs = []
+    await smokeDriver.runActualWindowsObserverProbe({ runtime: runtime(), log: text => logs.push(text),
+      loadObserver: async () => ({
+        readNativeProcesses(...args) {
+          expect(args).toEqual([])
+          read++
+          return [{ pid: process.pid, parentPid: process.ppid }]
+        },
+        async localBackendProcess(...args) {
+          expect(args).toHaveLength(2)
+          expect(args[1]).toBe(process.ppid)
+          port = args[0]
+          const socket = createConnection({ host: '127.0.0.1', port })
+          await once(socket, 'connect')
+          socket.destroy()
+          matched++
+          return { pid: process.pid, parentPid: process.ppid, ownership: 'child' }
+        }
+      }) })
+    expect([read, matched]).toEqual([1, 1])
+    expect(logs).toContain('fork actual observer: modulepath PRESENT=true')
+    expect(logs.at(-1)).toBe('fork actual observer: complete (diagnostic only)')
+    const socket = createConnection({ host: '127.0.0.1', port })
+    await expect(once(socket, 'connect')).rejects.toMatchObject({ code: 'ECONNREFUSED' })
+    socket.destroy()
+    expect(logs.join('\n')).not.toContain('private')
+  })
+  it.each([
+    ['library', 'error'], ['process-table', 'timeout'], ['listener', 'spawn'],
+    ['own-pid', 'error'], ['parent-pid', 'error'], ['wrong-listener', 'error'], ['wrong-ownership', 'error']
+  ])('sanitizes %s failure and closes its real listener', async (failure, kind) => {
+    const { createServer } = await import('node:net')
+    let server
+    const logs = []
+    const error = Object.assign(new Error('private-error argv token stderr raw-json'),
+      { code: failure === 'process-table' ? 'ETIMEDOUT' : failure === 'listener' ? 'ENOENT' : 'private-code' })
+    const stage = failure === 'library' ? 'library'
+      : ['own-pid', 'parent-pid', 'process-table'].includes(failure) ? 'process-table' : 'listener'
+    await expect(smokeDriver.runActualWindowsObserverProbe({ runtime: runtime(), log: text => logs.push(text),
+      makeServer: () => { server = createServer(); return server },
+      loadObserver: async () => {
+        if (failure === 'library') throw error
+        return {
+          readNativeProcesses() {
+            if (failure === 'process-table') throw error
+            return [{ pid: failure === 'own-pid' ? -1 : process.pid,
+              parentPid: failure === 'parent-pid' ? -1 : process.ppid }]
+          },
+          localBackendProcess() {
+            if (failure === 'listener') throw error
+            return { pid: failure === 'wrong-listener' ? -1 : process.pid, parentPid: process.ppid,
+              ownership: failure === 'wrong-ownership' ? 'host-ledger' : 'child' }
+          }
+        }
+      } })).rejects.toThrow(`Actual observer probe failed (${stage}; ${kind})`)
+    if (server) expect(server.listening).toBe(false)
+    expect(logs.join('\n')).not.toMatch(/private|complete/)
+  })
+
+  it('sanitizes a failed close rather than claiming completion', async () => {
+    const { createServer } = await import('node:net')
+    const logs = []
+    let server
+    await expect(smokeDriver.runActualWindowsObserverProbe({ runtime: runtime(), log: text => logs.push(text),
+      makeServer: () => {
+        server = createServer()
+        const close = server.close.bind(server)
+        server.close = callback => close(() => callback(new Error('private-close-path')))
+        return server
+      },
+      loadObserver: async () => ({
+        readNativeProcesses: () => [{ pid: process.pid, parentPid: process.ppid }],
+        localBackendProcess: () => ({ pid: process.pid, parentPid: process.ppid, ownership: 'child' })
+      }) })).rejects.toThrow('Actual observer probe failed (cleanup; error)')
+    expect(server.listening).toBe(false)
+    expect(logs.join('\n')).not.toMatch(/complete|private/)
+  })
+
+  it('sanitizes listener startup failure without running OS queries', async () => {
+    const { createServer } = await import('node:net')
+    const logs = []
+    let queried = false
+    await expect(smokeDriver.runActualWindowsObserverProbe({ runtime: { ...runtime(), env: {
+      GITHUB_ACTIONS: 'true', RUNNER_ENVIRONMENT: 'github-hosted' } }, log: text => logs.push(text),
+      makeServer: () => {
+        const server = createServer()
+        server.listen = () => { queueMicrotask(() => server.emit('error', new Error('private-listen'))); return server }
+        return server
+      }, loadObserver: async () => ({ readNativeProcesses: () => { queried = true } }) }))
+      .rejects.toThrow('Actual observer probe failed (listen; error)')
+    expect(queried).toBe(false)
+    expect(logs).toContain('fork actual observer: modulepath PRESENT=false')
+    expect(logs.join('\n')).not.toMatch(/complete|private/)
+  })
+
+  it.each([
+    { platform: 'darwin' }, { arch: 'arm64' },
+    { env: { GITHUB_ACTIONS: 'true', RUNNER_ENVIRONMENT: 'self-hosted' } },
+    { env: { GITHUB_ACTIONS: 'false', RUNNER_ENVIRONMENT: 'github-hosted' } }
+  ])('rejects unadmitted hosts before importing or listening: %j', async overrides => {
+    let touched = false
+    await expect(smokeDriver.runActualWindowsObserverProbe({ runtime: { ...runtime(), ...overrides },
+      log: () => { touched = true }, loadObserver: () => { touched = true }, makeServer: () => { touched = true } }))
+      .rejects.toThrow('Actual observer probe failed (admission; error)')
+    expect(touched).toBe(false)
+  })
+
+  it('uses the real shared library loader on this host without claiming native Windows proof', async () => {
+    const logs = []
+    await smokeDriver.runActualWindowsObserverProbe({ runtime: { ...runtime(), pid: process.pid, ppid: process.ppid },
+      log: text => logs.push(text) })
+    expect(logs.at(-1)).toBe('fork actual observer: complete (diagnostic only)')
+  })
+
+  it('routes the actual diagnostic CLI flag without reading an app spec', () => {
+    const result = spawnSync(process.execPath, [driver, '--actual-observer-probe'], {
+      env: { ...process.env, GITHUB_ACTIONS: 'false', RUNNER_ENVIRONMENT: 'github-hosted' },
+      encoding: 'utf8', timeout: 30_000 })
+    expect(result.status).toBe(1)
+    expect(result.stderr.trim()).toBe('fork native driver: Actual observer probe failed (admission; error)')
+  })
+})
+
 describe('fork native smoke driver admission', () => {
   it('rejects wrong runtime identity and nonempty metadata', () => {
     expect(() => validateLiveIdentity({ platform: 'darwin', arch: 'arm64', commit: 'b'.repeat(40) }, { commit: 'a'.repeat(40) })).toThrow()

@@ -25,6 +25,8 @@ def bash_variant(request, tmp_path, monkeypatch):
     parent = dict(os.environ)
     resolve = orchestrator.managed_shell.bash
     resolved = resolve(probe_env=child_environment('win32', str(tmp_path)))
+    discovery_parent_unchanged = dict(os.environ) == parent
+    assert discovery_parent_unchanged, 'Canonical discovery changed the parent environment'
     if not resolved:
         pytest.skip('Canonical Git Bash unavailable')
     image = Path(resolved).resolve()
@@ -57,8 +59,6 @@ def bash_variant(request, tmp_path, monkeypatch):
     try:
         yield
     finally:
-        unchanged = dict(os.environ) == parent
-        assert unchanged, 'Native variant execution changed the parent environment'
         assert len(private_homes) == 1, 'Expected one private shell selection'
         removed = all(not Path(home).exists() for home in private_homes)
         assert removed, 'Private execution directory survived cleanup'
@@ -68,4 +68,9 @@ def bash_variant(request, tmp_path, monkeypatch):
 def test_windows_standard_git_bash_preserves_helper_argument(tmp_path, bash_variant, control):
     # Reuse the exact original inert Windows-repr payload and both equality oracles.
     # Its real supervised executor must still prove cleanup, exit and capture success.
-    _argument_contract(tmp_path, control)
+    parent = dict(os.environ)
+    try:
+        _argument_contract(tmp_path, control)
+    finally:
+        execution_parent_unchanged = dict(os.environ) == parent
+        assert execution_parent_unchanged, 'Native variant execution changed the parent environment'

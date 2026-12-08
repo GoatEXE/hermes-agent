@@ -44,8 +44,13 @@ def test_windows_literal_roundtrip_and_execution_string_are_exact(tmp_path, lite
     assert result['_cleanup_confirmed'] is True
     assert result['exit_code'] == 0 and not result['output_withheld']
     assert not result['timed_out'] and not result['cancelled']
-    assert (tmp_path / 'literal-result').read_bytes() == literal.encode('utf-8')
     assert (tmp_path / 'command-result').read_bytes() == command.encode('utf-8')
+    # Git for Windows' shell_getc skips raw CR characters while parsing Bash
+    # source (MSYS2 bash/0005-bash-4.3-msys2-fix-lineendings.patch). That native
+    # language behavior must not be mistaken for transport corruption: the
+    # BASH_EXECUTION_STRING comparison above still requires every original byte.
+    expected_literal = literal.replace('\r', '').encode('utf-8')
+    assert (tmp_path / 'literal-result').read_bytes() == expected_literal
     parent_unchanged = dict(os.environ) == original
     assert parent_unchanged, 'Parent environment changed during native execution.'
 

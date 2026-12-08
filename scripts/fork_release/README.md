@@ -20,6 +20,10 @@ Automatic updates are disabled, including on macOS. Feeds and blockmaps do not
 establish signing or update readiness. Normal SmartScreen/Gatekeeper approval
 may be required; do not disable operating-system protections globally.
 
+The diagnostic artifact-reuse workflow can select any one of these four formats
+with `package_target`, or all four with the default `all`. It never publishes;
+its old-package receipts cannot replace current-source release acceptance.
+
 The preview has a persistent fork-specific app identity and separate Hermes,
 Electron and shared-auth paths. It does not migrate the ordinary installation's
 credentials or configuration. The secure-command plugin is a separate optional
@@ -36,6 +40,8 @@ permissions and receive no signing or publishing credentials.
 
 Two builds feed four **separate fresh hosted VMs**: Windows EXE, Windows ZIP,
 Mac DMG, and Mac ZIP. The smoke adapter refuses developer-machine installation.
+The macOS lanes use the explicit `macos-15` Apple Silicon runner rather than
+the moving `macos-latest` pool, and refuse a runner that does not report ARM64.
 It requires fresh fork profile paths, validates installed stamps and bundled
 runtime provenance, launches the real installed Electron application, checks
 local backend ownership, and calls the Bitwarden metadata RPC without vault

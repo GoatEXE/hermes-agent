@@ -18,13 +18,16 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [windows-2025, macos-latest]
+        os: [windows-2025, macos-15]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 60
     defaults:
       run:
         shell: bash
     steps:
+      - name: Require Apple Silicon on the macOS lane
+        if: runner.os == 'macOS'
+        run: test "$RUNNER_ARCH" = ARM64
       - name: Isolate native test state
         run: |
           printf 'HERMES_HOME=%s/fork-test-home\nHERMES_RUNTIME_DIR=%s/fork-test-runtime\n' \

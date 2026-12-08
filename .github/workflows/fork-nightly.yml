@@ -62,7 +62,7 @@ jobs:
             os: windows-2025
             platform: win32
           - id: macos
-            os: macos-latest
+            os: macos-15
             platform: darwin
     name: Native build (${{ matrix.id }})
     runs-on: ${{ matrix.os }}
@@ -73,6 +73,9 @@ jobs:
       PREFIX: ${{ needs.metadata.outputs.prefix }}
       NATIVE_PLATFORM: ${{ matrix.platform }}
     steps:
+      - name: Require Apple Silicon on the macOS lane
+        if: runner.os == 'macOS'
+        run: test "$RUNNER_ARCH" = ARM64
       - name: Isolate job state before running Python
         run: |
           printf 'HERMES_HOME=%s/fork-home\nHERMES_RUNTIME_DIR=%s/fork-runtime\n' \
@@ -158,11 +161,11 @@ jobs:
             build: windows
             suffix: win-x64-portable.zip
           - id: macos-dmg
-            os: macos-latest
+            os: macos-15
             build: macos
             suffix: mac-arm64.dmg
           - id: macos-zip
-            os: macos-latest
+            os: macos-15
             build: macos
             suffix: mac-arm64.zip
     # One format per fresh hosted OS account; never reuse or delete an old profile.
@@ -174,6 +177,9 @@ jobs:
       SUFFIX: ${{ matrix.suffix }}
       RECEIPT: ${{ matrix.id }}
     steps:
+      - name: Require Apple Silicon on the macOS lane
+        if: runner.os == 'macOS'
+        run: test "$RUNNER_ARCH" = ARM64
       - name: Isolate job state before running Python
         run: |
           printf 'HERMES_HOME=%s/fork-home\nHERMES_RUNTIME_DIR=%s/fork-runtime\n' \

@@ -25,7 +25,7 @@ on:
         description: Package formats to rehearse (ignored in observer mode)
         required: true
         type: choice
-        options: [all, windows-zip]
+        options: [all, windows-zip, windows-exe, macos-dmg, macos-zip]
         default: all
       source_run_id:
         description: Successful native-build source run ID (positive integer)
@@ -103,15 +103,15 @@ jobs:
           import os
 
           target = os.environ['PACKAGE_TARGET']
-          if target not in {'all', 'windows-zip'}:
+          if target not in {'all', 'windows-zip', 'windows-exe', 'macos-dmg', 'macos-zip'}:
               raise SystemExit('Invalid package target')
           rows = [
               {'id': 'windows-exe', 'os': 'windows-2025', 'build': 'windows', 'suffix': 'win-x64.exe'},
               {'id': 'windows-zip', 'os': 'windows-2025', 'build': 'windows', 'suffix': 'win-x64-portable.zip'},
-              {'id': 'macos-dmg', 'os': 'macos-latest', 'build': 'macos', 'suffix': 'mac-arm64.dmg'},
-              {'id': 'macos-zip', 'os': 'macos-latest', 'build': 'macos', 'suffix': 'mac-arm64.zip'},
+              {'id': 'macos-dmg', 'os': 'macos-15', 'build': 'macos', 'suffix': 'mac-arm64.dmg'},
+              {'id': 'macos-zip', 'os': 'macos-15', 'build': 'macos', 'suffix': 'mac-arm64.zip'},
           ]
-          if target == 'windows-zip':
+          if target != 'all':
               rows = [row for row in rows if row['id'] == target]
           with open(os.environ['GITHUB_OUTPUT'], 'a', encoding='utf-8') as output:
               output.write('matrix=' + json.dumps({'include': rows}, separators=(',', ':')) + '\n')
@@ -323,6 +323,9 @@ jobs:
       SUFFIX: ${{ matrix.suffix }}
       RECEIPT: ${{ matrix.id }}
     steps:
+      - name: Require Apple Silicon on the macOS lane
+        if: runner.os == 'macOS'
+        run: test "$RUNNER_ARCH" = ARM64
       - name: Isolate state before Python or project imports
         run: |
           set -euo pipefail

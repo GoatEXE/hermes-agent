@@ -22,6 +22,9 @@ jobs:
       fail-fast: false
       matrix:
         include:
+          - mode: full-context
+            repetitions: 5
+            selector: ''
           - mode: ttl-alone
             repetitions: 20
             selector: test_external_authority_changes_are_polled_without_leaking_results and ttl
@@ -66,11 +69,30 @@ jobs:
           MODE: ${{ matrix.mode }}
         run: |
           set -euo pipefail
+          case "$MODE" in
+            full-context)
+              # Match fork-native-tests.yml: concurrent file runner, no selector
+              # or -x; TTL/release remain in their original source-order context.
+              paths=(
+                tests/agent/test_project_command_execution.py
+                tests/agent/test_project_secret_commands.py
+                tests/agent/project_commands
+                tests/hermes_cli/test_local_runtime_processes.py
+                tests/hermes_cli/test_plugin_project_commands.py
+                tests/install/test_windows_native_observer.py
+                tests/scripts/fork_release
+              )
+              flags=(-m 'not live' -q)
+              ;;
+            ttl-alone|release-alone|ttl-then-release)
+              paths=(tests/agent/test_project_secret_commands.py)
+              flags=(-k "$SELECTOR" -x --tb=short -q)
+              ;;
+            *) exit 2 ;;
+          esac
           for ((iteration = 1; iteration <= REPETITIONS; iteration++)); do
             printf 'Cleanup probe mode=%s iteration=%s/%s\n' "$MODE" "$iteration" "$REPETITIONS"
-            # Fresh file subprocess per repetition; pair uses source collection
-            # order (TTL before release). Stop at the first failing test or teardown,
-            # and never retry that subprocess or continue the repetition loop.
-            scripts/run_tests.sh tests/agent/test_project_secret_commands.py \
-              --file-retries 0 -- -k "$SELECTOR" -x --tb=short -q
+            # A fresh runner per repetition; set -e stops on its first failure.
+            # No file retries or continuation after a failed subprocess.
+            scripts/run_tests.sh "${paths[@]}" --file-retries 0 -- "${flags[@]}"
           done

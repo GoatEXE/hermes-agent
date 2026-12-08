@@ -1,4 +1,4 @@
-"""Test-owned, payload-free observations of the real Windows cleanup barrier.
+"""Test-owned, payload-free observations of native and private-context cleanup.
 
 No extra native queries, retained handles, cancellation, retries or changed results.
 Only fixed labels, bounded counters and allowlisted primitive state reach reports.
@@ -19,7 +19,7 @@ _PHASES = frozenset({
     'job_close', 'spawn', 'collect', 'runner_stop', 'runner_finish', 'lease_check',
     'OpenProcess', 'IsProcessInJob', 'WaitForSingleObject', 'CloseHandle',
     'GetQueuedCompletionStatus', 'PostQueuedCompletionStatus', 'TerminateJobObject',
-    'QueryInformationJobObject',
+    'QueryInformationJobObject', 'private_context_enter', 'private_context_exit',
 })
 _COUNTS = frozenset({
     'retained', 'active', 'total', 'listed', 'wait_members', 'leases',
@@ -99,6 +99,12 @@ class Diagnostics:
             return result
         return observed
 
+    def wrap_context(self, real):
+        @wraps(real)
+        def observed(*args, **kwargs):
+            return _ObservedContext(real(*args, **kwargs), self)
+        return observed
+
     def native_result(self, name, result, error):
         """Observe existing API outcomes, not handles or pointed-to identities."""
         if name not in {'OpenProcess', 'IsProcessInJob', 'WaitForSingleObject', 'CloseHandle',
@@ -134,6 +140,29 @@ class Diagnostics:
 
     def render(self):
         return json.dumps(self.snapshot(), sort_keys=True)
+
+
+class _ObservedContext:
+    def __init__(self, context, diagnostics):
+        self._context = context
+        self._diagnostics = diagnostics
+
+    def __enter__(self):
+        return self._diagnostics.wrap('private_context_enter', self._context.__enter__)()
+
+    def __exit__(self, kind, error, traceback):
+        diagnostics = self._diagnostics
+        diagnostics.count('private_context_exit', 'entered')
+        try:
+            result = self._context.__exit__(kind, error, traceback)
+        except BaseException as raised:
+            diagnostics.count('private_context_exit', 'raised')
+            # A context may re-raise the body's exact exception without a cleanup failure.
+            if raised is not error:
+                diagnostics.failure('private_context_exit', raised)
+            raise
+        diagnostics.count('private_context_exit', 'returned')
+        return result
 
 
 class FailureReports:
@@ -193,9 +222,12 @@ def _native_api(api, diagnostics):
 def install(monkeypatch, diagnostics):
     """Call only on native Windows; wrap real collaborators without OS emulation."""
     from agent.vault_backends.project_commands import leases
+    from agent.vault_backends.project_commands.execution import orchestrator
     from agent.vault_backends.project_commands.execution.windows import WindowsRunner
     from hermes_cli.local_runtime import processes
 
+    monkeypatch.setattr(orchestrator, '_private_directory',
+                        diagnostics.wrap_context(orchestrator._private_directory))
     original_init = processes._WindowsJob.__init__
 
     def initialized(job):

@@ -149,9 +149,133 @@ def test_windows_cleanup_diagnostics_observes_real_barrier(broker, _observe_nati
     assert snapshot['first_failure'] is None
     assert snapshot['observer_failures'] == 0
     assert snapshot['counts']['WaitForSingleObject:signaled'] >= 1
+    assert snapshot['counts']['private_context_enter:returned'] == 1
+    assert snapshot['counts']['private_context_exit:returned'] == 1
     assert snapshot['state']['returncode_present'] is True
     assert snapshot['state']['handle_closed'] is True
     assert snapshot['state']['cleanup_confirmed'] is True
+
+
+def test_native_cleanup_diagnostics_classifies_private_context_cleanup_failure():
+    from contextlib import contextmanager
+    from tests.agent.project_commands.native_cleanup_diagnostics import Diagnostics
+
+    diagnostics = Diagnostics()
+    sentinel = 'private-path-result-args-error-canary'
+    failure = OSError(sentinel)
+    result = {'private': sentinel}
+    calls = []
+
+    @contextmanager
+    def private_context(argument):
+        assert argument is result
+        calls.append('enter')
+        try:
+            yield sentinel
+        finally:
+            calls.append('exit')
+            raise failure
+
+    with pytest.raises(OSError) as caught:
+        with diagnostics.wrap_context(private_context)(result) as value:
+            assert value is sentinel
+            calls.append('body')
+    assert caught.value is failure
+    assert calls == ['enter', 'body', 'exit']
+    snapshot = diagnostics.snapshot()
+    assert snapshot['first_failure'] == {
+        'phase': 'private_context_exit', 'error': 'OSError', 'state': {}}
+    assert snapshot['counts'] == {
+        'private_context_enter:entered': 1, 'private_context_enter:returned': 1,
+        'private_context_exit:entered': 1, 'private_context_exit:raised': 1}
+    assert snapshot['observer_failures'] == 0
+    assert sentinel not in diagnostics.render()
+
+
+@pytest.mark.parametrize('body_error', [False, True])
+def test_native_cleanup_diagnostics_observes_original_private_directory(body_error):
+    from contextlib import nullcontext
+    from tests.agent.project_commands.native_cleanup_diagnostics import Diagnostics
+
+    diagnostics = Diagnostics()
+    result = {'_cleanup_confirmed': True}
+    failure = RuntimeError('private-directory-body-canary')
+    context = diagnostics.wrap_context(orchestrator._private_directory)(result)
+    private = None
+    with pytest.raises(RuntimeError) if body_error else nullcontext() as caught:
+        with context as private:
+            assert Path(private).is_dir()
+            if body_error:
+                raise failure
+    if body_error:
+        assert caught is not None
+        assert caught.value is failure
+    assert private is not None
+    assert result == {'_cleanup_confirmed': True}
+    assert not Path(private).exists()
+    snapshot = diagnostics.snapshot()
+    assert snapshot['first_failure'] is None
+    assert snapshot['counts'] == {
+        'private_context_enter:entered': 1, 'private_context_enter:returned': 1,
+        'private_context_exit:entered': 1, 'private_context_exit:returned': 1}
+    assert private not in diagnostics.render()
+    assert str(failure) not in diagnostics.render()
+
+
+@pytest.mark.parametrize('outcome', ['success', 'body-error', 'suppressed', 'enter-error', 'reraised-body'])
+def test_native_cleanup_diagnostics_preserves_private_context_protocol(outcome):
+    from tests.agent.project_commands.native_cleanup_diagnostics import Diagnostics
+
+    diagnostics = Diagnostics()
+    sentinel = 'private-context-protocol-canary'
+    value = object()
+    failure = RuntimeError(sentinel)
+    calls = []
+    suppression = object() if outcome == 'suppressed' else None
+
+    class PrivateContext:
+        def __enter__(self):
+            calls.append('enter')
+            if outcome == 'enter-error':
+                raise failure
+            return value
+
+        def __exit__(self, kind, error, traceback):
+            calls.append('exit')
+            if outcome != 'success':
+                assert kind is RuntimeError and error is failure
+                assert traceback is failure.__traceback__
+            if outcome == 'reraised-body':
+                raise error
+            return suppression
+
+    context = diagnostics.wrap_context(PrivateContext)()
+    if outcome in {'body-error', 'enter-error', 'reraised-body'}:
+        with pytest.raises(RuntimeError) as caught:
+            with context as entered:
+                assert entered is value
+                calls.append('body')
+                raise failure
+        assert caught.value is failure
+    else:
+        with context as entered:
+            assert entered is value
+            calls.append('body')
+            if outcome == 'suppressed':
+                raise failure
+    assert calls == (['enter'] if outcome == 'enter-error' else ['enter', 'body', 'exit'])
+    snapshot = diagnostics.snapshot()
+    if outcome == 'enter-error':
+        assert snapshot['first_failure']['phase'] == 'private_context_enter'
+        assert 'private_context_exit:entered' not in snapshot['counts']
+    else:
+        assert snapshot['first_failure'] is None
+        assert snapshot['counts']['private_context_exit:entered'] == 1
+    # Direct protocol calls must preserve even a non-bool suppression result.
+    if outcome == 'suppressed':
+        assert context.__exit__(RuntimeError, failure, failure.__traceback__) is suppression
+    assert snapshot['observer_failures'] == 0
+    assert sentinel not in diagnostics.render()
 
 
 def test_native_cleanup_diagnostics_preserves_calls_and_first_failure():

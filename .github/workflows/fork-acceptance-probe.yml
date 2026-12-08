@@ -1,0 +1,266 @@
+name: Fork diagnostic artifact-reuse probe (not release acceptance)
+run-name: Diagnostic only — source run ${{ inputs.source_run_id }} / harness ${{ github.sha }}
+
+on:
+  workflow_dispatch:
+    inputs:
+      source_run_id:
+        description: Successful native-build source run ID (positive integer)
+        required: true
+        type: string
+      source_commit:
+        description: Exact source package commit (full 40-character hexadecimal SHA)
+        required: true
+        type: string
+      source_version:
+        description: Exact package version (canonical X.Y.Z-nightly.N; no v prefix)
+        required: true
+        type: string
+
+permissions:
+  contents: read
+  actions: read
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  PYTHONUTF8: '1'
+
+# No publication/build/signing job. Old package bytes and current harness code
+# deliberately differ: these receipts must never enter release assembly.
+jobs:
+  source:
+    if: github.event_name == 'workflow_dispatch' && github.repository == 'GoatEXE/hermes-agent' && github.ref == 'refs/heads/feat/bitwarden-vault-secrets'
+    name: Admit trusted source bytes (diagnostic reuse only)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    outputs:
+      run-id: ${{ steps.validate.outputs.run-id }}
+      commit: ${{ steps.validate.outputs.commit }}
+      version: ${{ steps.validate.outputs.version }}
+      prefix: ${{ steps.identity.outputs.prefix }}
+    steps:
+      - name: Isolate state before Python or project imports
+        run: |
+          set -euo pipefail
+          printf 'HERMES_HOME=%s/probe-home\nHERMES_RUNTIME_DIR=%s/probe-runtime\n' \
+            "$RUNNER_TEMP" "$RUNNER_TEMP" >> "$GITHUB_ENV"
+      - name: Validate all inputs and read trusted source-run metadata
+        id: validate
+        env:
+          SOURCE_RUN_ID: ${{ inputs.source_run_id }}
+          SOURCE_COMMIT: ${{ inputs.source_commit }}
+          SOURCE_VERSION: ${{ inputs.source_version }}
+        run: |
+          set -euo pipefail
+          python3 -S - <<'PY'
+          import json
+          import os
+          import re
+          import urllib.request
+
+          run_id = os.environ['SOURCE_RUN_ID']
+          commit = os.environ['SOURCE_COMMIT']
+          version = os.environ['SOURCE_VERSION']
+          patterns = (
+              (run_id, r'[1-9][0-9]{0,18}'),
+              (commit, r'[0-9a-f]{40}'),
+              (version, r'(?:0|[1-9][0-9]{0,8})\.(?:0|[1-9][0-9]{0,8})\.(?:0|[1-9][0-9]{0,8})-nightly\.[1-9][0-9]{0,8}'),
+          )
+          if not all(re.fullmatch(pattern, value) for value, pattern in patterns):
+              raise SystemExit('Invalid source inputs: require positive run ID, full SHA and canonical nightly version')
+          # Keep API identifiers in signed-64-bit range and package filenames bounded.
+          if int(run_id) > (1 << 63) - 1 or len(version) > 64:
+              raise SystemExit('Source run ID or version exceeds diagnostic limits')
+          repo = 'GoatEXE/hermes-agent'
+          base = f'https://api.github.com/repos/{repo}/actions/runs/{run_id}'
+
+          def read_api(url):
+              # Public own-fork CI metadata only: no token enters this process.
+              request = urllib.request.Request(url, headers={
+                  'Accept': 'application/vnd.github+json',
+                  'X-GitHub-Api-Version': '2022-11-28',
+                  'User-Agent': 'fork-diagnostic-probe',
+              })
+              with urllib.request.urlopen(request, timeout=60) as response:
+                  return json.load(response)
+
+          run = read_api(base)
+          expected = {
+              'id': int(run_id),
+              'head_branch': 'feat/bitwarden-vault-secrets',
+              'path': '.github/workflows/fork-nightly.yml',
+              'event': 'push',
+          }
+          if any(run.get(key) != value for key, value in expected.items()):
+              raise SystemExit('Source run identity, workflow, branch or event mismatch')
+          if any(run.get(key, {}).get('full_name') != repo for key in ('repository', 'head_repository')):
+              raise SystemExit('Source run repository or head_repository mismatch')
+          if run.get('head_sha') != commit:
+              raise SystemExit('Source run head SHA mismatch')
+          jobs = []
+          page = 1
+          while True:
+              batch = read_api(f'{base}/jobs?filter=latest&per_page=100&page={page}')
+              jobs.extend(batch['jobs'])
+              if len(jobs) == batch['total_count']:
+                  break
+              if not batch['jobs'] or len(jobs) > batch['total_count'] or page >= 100:
+                  raise SystemExit('Incomplete source-job pagination')
+              page += 1
+          for name in ('Native build (windows)', 'Native build (macos)'):
+              matches = [job for job in jobs if job['name'] == name]
+              if len(matches) != 1 or matches[0]['conclusion'] != 'success':
+                  raise SystemExit(f'Required source job not uniquely successful: {name}')
+          with open(os.environ['GITHUB_OUTPUT'], 'a', encoding='utf-8') as output:
+              output.write(f'run-id={run_id}\ncommit={commit}\nversion={version}\n')
+          print('Validated own-fork push run and both successful native-build jobs; not release acceptance.')
+          PY
+      - uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Derive artifact identity from the current distribution config
+        id: identity
+        env:
+          SOURCE_VERSION: ${{ steps.validate.outputs.version }}
+        run: |
+          set -euo pipefail
+          python3 -S - <<'PY'
+          import json
+          import os
+          import re
+          from pathlib import Path
+
+          config = json.loads(Path('scripts/fork_release/distribution.json').read_text(encoding='utf-8-sig'))
+          if config['repository'] != 'GoatEXE/hermes-agent' or config['channel'] != 'nightly':
+              raise SystemExit('Unexpected distribution authority or channel')
+          identity = config['identity']['artifactNamePascal']
+          if not re.fullmatch(r'[A-Za-z][A-Za-z0-9]*', identity):
+              raise SystemExit('Unsafe artifact identity')
+          with open(os.environ['GITHUB_OUTPUT'], 'a', encoding='utf-8') as output:
+              output.write(f'prefix={identity}-{os.environ["SOURCE_VERSION"]}\n')
+          PY
+
+  probe:
+    if: github.event_name == 'workflow_dispatch' && github.repository == 'GoatEXE/hermes-agent' && github.ref == 'refs/heads/feat/bitwarden-vault-secrets'
+    needs: source
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - id: windows-exe
+            os: windows-2025
+            build: windows
+            suffix: win-x64.exe
+          - id: windows-zip
+            os: windows-2025
+            build: windows
+            suffix: win-x64-portable.zip
+          - id: macos-dmg
+            os: macos-15
+            build: macos
+            suffix: mac-arm64.dmg
+          - id: macos-zip
+            os: macos-15
+            build: macos
+            suffix: mac-arm64.zip
+    name: Diagnostic old bytes / current harness (${{ matrix.id }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    env:
+      SOURCE_RUN_ID: ${{ needs.source.outputs.run-id }}
+      SOURCE_COMMIT: ${{ needs.source.outputs.commit }}
+      SOURCE_VERSION: ${{ needs.source.outputs.version }}
+      HARNESS_COMMIT: ${{ github.sha }}
+      PREFIX: ${{ needs.source.outputs.prefix }}
+      SUFFIX: ${{ matrix.suffix }}
+      RECEIPT: ${{ matrix.id }}
+    steps:
+      - name: Isolate state before Python or project imports
+        run: |
+          set -euo pipefail
+          printf 'HERMES_HOME=%s/probe-home\nHERMES_RUNTIME_DIR=%s/probe-runtime\n' \
+            "$RUNNER_TEMP" "$RUNNER_TEMP" >> "$GITHUB_ENV"
+      - uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: ./.github/actions/setup-pm
+        with:
+          toolchain: all
+          extras: '["keychain"]'
+          archive-inputs: 'false'
+          save-tools-cache: 'false'
+          save-python-cache: 'false'
+          save-node-cache: 'false'
+      - name: Download exact admitted source-run artifact (missing or expired fails)
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          name: fork-native-assets-${{ matrix.build }}
+          path: ${{ runner.temp }}/probe-assets
+          repository: GoatEXE/hermes-agent
+          run-id: ${{ needs.source.outputs.run-id }}
+          github-token: ${{ github.token }}
+      - name: Prepare locked existing tests-js driver dependencies
+        run: |
+          set -euo pipefail
+          node scripts/build/node-deps.mjs --source "$PWD" --workspace tests-js
+      - name: Record distinct source and harness provenance
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$HARNESS_COMMIT"
+          python - <<'PY'
+          import json
+          import os
+          from pathlib import Path
+
+          receipts = Path(os.environ['RUNNER_TEMP']) / 'probe-receipts'
+          receipts.mkdir(exist_ok=False)
+          provenance = {
+              'purpose': 'diagnostic-only artifact reuse; not release acceptance or publication',
+              'repository': 'GoatEXE/hermes-agent',
+              'sourceRunId': os.environ['SOURCE_RUN_ID'],
+              'sourceCommit': os.environ['SOURCE_COMMIT'],
+              'sourceVersion': os.environ['SOURCE_VERSION'],
+              'harnessCommit': os.environ['HARNESS_COMMIT'],
+              'format': os.environ['RECEIPT'],
+          }
+          (receipts / f'{os.environ["RECEIPT"]}-provenance.json').write_text(
+              json.dumps(provenance, indent=2) + '\n', encoding='utf-8')
+          PY
+      - name: Probe one old package on one fresh VM with current harness
+        run: |
+          set -euo pipefail
+          python -m scripts.fork_release.smoke \
+            --artifact "$RUNNER_TEMP/probe-assets/$PREFIX-$SUFFIX" \
+            --distribution-config "$GITHUB_WORKSPACE/scripts/fork_release/distribution.json" \
+            --commit "$SOURCE_COMMIT" \
+            --work "$RUNNER_TEMP/probe-smoke" --out "$RUNNER_TEMP/probe-receipts/$RECEIPT.json" \
+            2>&1 | tee "$RUNNER_TEMP/probe-harness.log"
+      - name: Summarize diagnostic scope (never current-HEAD release acceptance)
+        if: always()
+        run: |
+          set -euo pipefail
+          {
+            printf '## Diagnostic reuse only — %s\n\n' "$RECEIPT"
+            printf -- '- Source run: `%s`\n- Source package SHA: `%s`\n' "$SOURCE_RUN_ID" "$SOURCE_COMMIT"
+            printf -- '- Source version: `%s`\n- Current harness SHA: `%s`\n\n' "$SOURCE_VERSION" "$HARNESS_COMMIT"
+            printf '%s\n' 'Old package bytes exercised by newer harness code; no build, signing, publication or current-HEAD release acceptance claim.'
+          } >> "$GITHUB_STEP_SUMMARY"
+      # Explicit files only: no profiles, driver specs, connection files, screenshots,
+      # token-bearing raw captures or whole work directories enter artifact custody.
+      - name: Retain only diagnostic proof JSON and exact harness logs
+        if: always()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: fork-probe-proof-${{ github.run_id }}-${{ github.run_attempt }}-${{ matrix.id }}
+          path: |
+            ${{ runner.temp }}/probe-receipts/${{ matrix.id }}.json
+            ${{ runner.temp }}/probe-receipts/${{ matrix.id }}-provenance.json
+            ${{ runner.temp }}/probe-smoke/native-smoke.log
+            ${{ runner.temp }}/probe-harness.log
+          if-no-files-found: warn
+          retention-days: 14

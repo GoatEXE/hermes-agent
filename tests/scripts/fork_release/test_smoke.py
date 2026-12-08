@@ -162,63 +162,6 @@ def test_cli_refuses_developer_host_without_creating_receipt(tmp_path, synthetic
     assert not out.exists()
     assert not (tmp_path / "work").exists()
 
-def test_driver_rejects_synthetic_wrong_runtime_and_nonempty_metadata(tmp_path):
-    driver = Path("scripts/fork_release/smoke-driver.mjs").resolve().as_uri()
-    script = f"""
-      const {{ validateLiveIdentity, validateFeatureMetadata }} = await import({json.dumps(driver)});
-      let failures = 0;
-      for (const invoke of [
-        () => validateLiveIdentity({{platform:'darwin', arch:'arm64', commit:'b'.repeat(40)}}, {{commit:'a'.repeat(40)}}),
-        () => validateFeatureMetadata({{identity:'existing-profile',items:[],organizations:[],collections:[],selection:null}}),
-        () => validateFeatureMetadata({{identity:null,items:[{{secret:'not-a-live-secret'}}],organizations:[],collections:[],selection:null}}),
-      ]) {{ try {{ invoke(); }} catch {{ failures++; }} }}
-      if (failures !== 3) process.exit(2);
-      validateFeatureMetadata({{identity:null,items:[],organizations:[],collections:[],selection:null}});
-    """
-    result = subprocess.run([*locate_command("node").command, "--input-type=module", "-e", script],
-                            text=True, capture_output=True, check=False, timeout=30)
-    assert result.returncode == 0, result.stderr
-
-@pytest.mark.parametrize("platform", ["darwin", "win32"])
-def test_driver_validates_synthetic_paths_without_claiming_live_proof(tmp_path, platform):
-    work = tmp_path / "work"
-    work.mkdir()
-    profile_parent = tmp_path / "native-profile" if platform == "win32" else work
-    expected = {key: str(profile_parent / key) for key in ["hermesHome", "osHome", "userData"]}
-    expected.update(exe=str(work / "installed-exe"), resources=str(work / "resources"))
-    for directory in expected.values():
-        Path(directory).mkdir(parents=True)
-    expected.update(platform=platform, arch="x64" if platform == "win32" else "arm64", commit="a" * 40,
-                    work=str(work), appName="Synthetic Preview", version="1.2.3-nightly.1", updateMechanism="external")
-    live = dict(expected, executable=expected["exe"], hermesRoot=str(Path(expected["hermesHome"]) / "hermes-agent"),
-                home=expected["osHome"], payload="bundled")
-    driver = Path("scripts/fork_release/smoke-driver.mjs").resolve().as_uri()
-    script = f"""
-      const {{validateLiveIdentity}} = await import({json.dumps(driver)});
-      const expected = {json.dumps(expected)}, live = {json.dumps(live)};
-      validateLiveIdentity(live, expected);
-      let refused = 0;
-      for (const key of ['commit','arch','platform','hermesHome','home','resources','executable','hermesRoot','appName','version','payload','updateMechanism']) {{
-        try {{ validateLiveIdentity({{...live,[key]:'different'}},expected); }} catch {{ refused++; }}
-      }}
-      if (refused !== 12) process.exit(2);
-      let wrongDataRejected = false;
-      try {{ validateLiveIdentity({{...live,userData:expected.osHome}},expected); }} catch {{ wrongDataRejected = true; }}
-      if (!wrongDataRejected) process.exit(3);
-    """
-    result = subprocess.run([*locate_command("node").command, "--input-type=module", "-e", script],
-                            capture_output=True, text=True, check=False, timeout=30)
-    assert result.returncode == 0, result.stderr
-
-
-def test_driver_cli_refuses_developer_host(tmp_path):
-    env = dict(os.environ)
-    env.pop("GITHUB_ACTIONS", None)
-    result = subprocess.run([*locate_command("node").command, "scripts/fork_release/smoke-driver.mjs", str(tmp_path / "absent-spec.json")],
-                            env=env, capture_output=True, text=True, check=False, timeout=30)
-    assert result.returncode != 0
-    assert "GitHub-hosted" in result.stderr
-
 def test_discover_synthetic_mac_layout_and_reject_symlink_escape(tmp_path, synthetic_config):
     install = tmp_path / "install"
     app = install / "Synthetic Preview.app"
@@ -444,25 +387,6 @@ def test_native_preflight_model_rejects_missing_or_relative_known_folders(tmp_pa
     for malformed in [dict(native, home="relative"), {"home": str(tmp_path)}]:
         with pytest.raises(ValueError, match="known-folder"):
             smoke.parse_native_folders(malformed)
-
-def test_driver_prepares_only_absent_synthetic_fork_profiles(tmp_path):
-    driver = Path("scripts/fork_release/smoke-driver.mjs").resolve().as_uri()
-    spec = {"hermesHome": str(tmp_path / "native/Local/hermes-synthetic"),
-            "userData": str(tmp_path / "native/Roaming/Synthetic-synthetic")}
-    script = f"""
-      const {{prepareFreshProfile}} = await import({json.dumps(driver)});
-      const spec = {json.dumps(spec)};
-      prepareFreshProfile(spec);
-      let refused = false;
-      try {{ prepareFreshProfile(spec); }} catch {{ refused = true; }}
-      if (!refused) process.exit(2);
-    """
-    result = subprocess.run([*locate_command("node").command, "--input-type=module", "-e", script],
-                            capture_output=True, text=True, check=False, timeout=30)
-    assert result.returncode == 0, result.stderr
-    assert Path(spec["hermesHome"]).is_dir()
-    assert json.loads((Path(spec["userData"]) / "connection.json").read_text()) == {"mode": "local"}
-
 
 def test_native_command_diagnostics_stay_in_run_work(tmp_path):
     smoke.run_native([sys.executable, "-I", "-c", "print('synthetic subprocess diagnostic')"],

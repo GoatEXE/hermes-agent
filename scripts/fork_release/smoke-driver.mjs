@@ -2,7 +2,7 @@
 import fs from 'node:fs'
 import path from 'node:path'
 import { createRequire } from 'node:module'
-import { pathToFileURL } from 'node:url'
+import { fileURLToPath, pathToFileURL } from 'node:url'
 
 function samePath(left, right) {
   return typeof left === 'string' && typeof right === 'string' && fs.realpathSync(left) === fs.realpathSync(right)
@@ -63,6 +63,71 @@ export function validateFeatureMetadata(result) {
   }
 }
 
+// Runs entirely inside the installed renderer; credentials never leave it.
+export async function readFeatureMetadata(openSocket) {
+  let stage = 'mint'
+  let socket, timer
+  try {
+    const minted = await window.hermesDesktop.getGatewayWsUrl()
+    stage = 'admission'
+    const wsUrl = typeof minted === 'string' ? minted : minted?.ok ? minted.wsUrl : null
+    const target = new URL(wsUrl)
+    if (!['ws:', 'wss:'].includes(target.protocol) ||
+        !['127.0.0.1', 'localhost', '[::1]'].includes(target.hostname) ||
+        !target.searchParams.get('native_dial') || !target.searchParams.get('ticket')) {
+      throw new Error('Native local socket required')
+    }
+    stage = 'connect'
+    socket = openSocket(wsUrl)
+    return await new Promise((resolve, reject) => {
+      timer = setTimeout(() => { stage = 'timeout'; reject() }, 30_000)
+      socket.onerror = socket.onclose = () => reject()
+      socket.onopen = () => {
+        if (socket.protocol !== 'hermes-gateway-v1') { reject(); return }
+        // Native dials are canonical at open (DialReadiness.begin). The read-only
+        // metadata RPC needs no client.capabilities hello or server callbacks.
+        stage = 'rpc'
+        try {
+          socket.send(JSON.stringify({ jsonrpc: '2.0', id: 'fork-smoke-metadata',
+            method: 'vault.bitwarden.items', params: {} }))
+        } catch { reject() }
+      }
+      socket.onmessage = event => {
+        try {
+          const message = JSON.parse(String(event.data))
+          if (message.id !== 'fork-smoke-metadata') return
+          if (message.error || !Object.hasOwn(message, 'result')) reject()
+          else resolve(message.result)
+        } catch { reject() }
+      }
+    })
+  } catch {
+    // Never propagate preload, URL, socket or server error text: it can carry
+    // the private ticket/descriptor. Stages are fixed literals, not peer input.
+    throw new Error(`Feature RPC failed (${stage})`)
+  } finally {
+    clearTimeout(timer)
+    if (socket) {
+      socket.onopen = socket.onerror = socket.onclose = socket.onmessage = null
+      socket.close()
+    }
+  }
+}
+
+// Bundle the official renderer auth seam, not a second implementation of its
+// ticket/subprotocol rules. Only credential-free code crosses into page.evaluate.
+export async function featureProbeSource() {
+  const require = createRequire(new URL('../../tests-js/package.json', import.meta.url))
+  const { build } = require('esbuild')
+  const renderer = fileURLToPath(new URL('../../apps/desktop/src/api/canonical-protocol.ts', import.meta.url))
+  const bundle = await build({
+    stdin: { contents: `export { openGatewaySocket } from ${JSON.stringify(renderer)}`, loader: 'ts',
+      resolveDir: path.dirname(renderer) },
+    bundle: true, write: false, format: 'iife', globalName: 'forkNativeTransport', platform: 'browser',
+  })
+  return `(async () => {\n${bundle.outputFiles[0].text}\nreturn (${readFeatureMetadata.toString()})(forkNativeTransport.openGatewaySocket)\n})()`
+}
+
 async function driverDependencies() {
   const require = createRequire(new URL('../../tests-js/package.json', import.meta.url))
   const { _electron } = require('@playwright/test')
@@ -110,32 +175,7 @@ async function runDriver(spec, dependencies) {
     }
     const backend = localBackendProcess(Number(base.port), native.pid, spec.hermesHome)
     assertBackendOrigin(backend, spec.payloadRoot, 'bundled', { appReportedRoot: identity.hermesRoot, installedCommit: spec.commit })
-    const metadata = await page.evaluate(async () => {
-      const minted = await window.hermesDesktop.getGatewayWsUrl()
-      const wsUrl = typeof minted === 'string' ? minted : minted.ok ? minted.wsUrl : null
-      if (!wsUrl || !['127.0.0.1', 'localhost', '[::1]'].includes(new URL(wsUrl).hostname)) {
-        throw new Error('Metadata RPC requires a local authenticated socket')
-      }
-      return await new Promise((resolve, reject) => {
-        const socket = new WebSocket(wsUrl)
-        const timer = setTimeout(() => { socket.close(); reject(new Error('Feature RPC timeout')) }, 30_000)
-        const fail = () => { clearTimeout(timer); socket.close(); reject(new Error('Feature RPC connection failed')) }
-        socket.onerror = fail
-        socket.onclose = fail
-        socket.onopen = () => socket.send(JSON.stringify({ jsonrpc: '2.0', id: 'fork-smoke-metadata',
-          method: 'vault.bitwarden.items', params: {} }))
-        socket.onmessage = event => {
-          const message = JSON.parse(String(event.data))
-          if (message.id !== 'fork-smoke-metadata') return
-          clearTimeout(timer)
-          socket.onclose = null
-          socket.close()
-          if (message.error || !Object.hasOwn(message, 'result')) {
-            reject(new Error('Installed Bitwarden metadata RPC failed'))
-          } else resolve(message.result)
-        }
-      })
-    })
+    const metadata = await page.evaluate(await featureProbeSource())
     validateFeatureMetadata(metadata)
     await page.screenshot({ path: path.join(spec.work, 'installed-window.png') })
     // A graceful close is required; no success file while the app is still running.

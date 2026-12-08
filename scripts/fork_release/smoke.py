@@ -17,6 +17,8 @@ import hashlib
 import json
 from pathlib import Path
 import re
+import time
+import shutil
 
 from scripts.bundles.distribution import bundle_environment, validate_config
 
@@ -258,11 +260,137 @@ def run_native(command: list[str] | str, env: dict[str, str], work: Path, *, tim
                        stdout=log, stderr=subprocess.STDOUT)
 
 
+def installer_tree_usage(root: Path) -> dict:
+    files = total_bytes = 0
+    for index, candidate in enumerate(root.rglob("*")):
+        if index >= 100_000:
+            return {"files": files, "bytes": total_bytes, "truncated": True}
+        if not candidate.is_symlink() and candidate.is_file():
+            try:
+                total_bytes += candidate.stat().st_size
+                files += 1
+            except FileNotFoundError:
+                # The installer can rename temporary files while we sample.
+                continue
+    return {"files": files, "bytes": total_bytes, "truncated": False}
+
+
+def installer_snapshot(pid: int, install: Path) -> dict:
+    """Run only in the bounded Windows diagnostic child; never return user text."""
+    import ctypes
+    from ctypes import wintypes
+    import psutil
+
+    root = psutil.Process(pid)
+    processes = [root, *root.children(recursive=True)]
+    identities: dict[str, int] = {}
+    cpu_seconds = read_bytes = write_bytes = unavailable = 0
+    live_pids = set()
+    known = {"powershell.exe", "pwsh.exe", "cmd.exe", "tasklist.exe", "findstr.exe", "7za.exe"}
+    for process in processes:
+        try:
+            name = PureWindowsPath(process.exe()).name.lower()
+            identity = "installer" if process.pid == pid else name if name in known else "other"
+            identities[identity] = identities.get(identity, 0) + 1
+            live_pids.add(process.pid)
+            cpu = process.cpu_times()
+            cpu_seconds += cpu.user + cpu.system
+            io = process.io_counters()
+            read_bytes += io.read_bytes
+            write_bytes += io.write_bytes
+        except (psutil.NoSuchProcess, psutil.AccessDenied):
+            unavailable += 1
+
+    user32 = ctypes.WinDLL("user32", use_last_error=True)
+    callback_type = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+    user32.EnumWindows.argtypes = [callback_type, wintypes.LPARAM]
+    user32.EnumWindows.restype = wintypes.BOOL
+    user32.GetWindowThreadProcessId.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.DWORD)]
+    user32.GetWindowTextLengthW.argtypes = [wintypes.HWND]
+    user32.IsWindowVisible.argtypes = [wintypes.HWND]
+    windows = {"total": 0, "visible": 0, "titled": 0}
+
+    @callback_type
+    def visit(hwnd, _):
+        owner = wintypes.DWORD()
+        user32.GetWindowThreadProcessId(hwnd, ctypes.byref(owner))
+        if owner.value in live_pids:
+            windows["total"] += 1
+            windows["visible"] += int(bool(user32.IsWindowVisible(hwnd)))
+            # Do not retrieve titles: even a dialog title can contain user data.
+            windows["titled"] += int(user32.GetWindowTextLengthW(hwnd) > 0)
+        return True
+
+    user32.EnumWindows(visit, 0)
+    installed = installer_tree_usage(install)
+    temporary = installer_tree_usage(install.parent / "tmp")
+    stage = ("installed-files-present" if installed["files"] else
+             "temporary-files-only" if temporary["files"] else "no-files-yet")
+    return {"processes": identities, "unavailableProcesses": unavailable,
+            "cpuSeconds": cpu_seconds, "readBytes": read_bytes, "writeBytes": write_bytes,
+            "windows": windows, "installed": installed, "temporary": temporary,
+            "observedStage": stage, "workVolumeFreeBytes": shutil.disk_usage(install.parent).free}
+
+
+def installer_diagnostics(pid: int, env: dict[str, str], work: Path) -> dict:
+    # Keep introspection out of the supervisor: a blocked OS query must not
+    # turn the installer timeout itself into an unbounded hang.
+    probe = ("import json,runpy,sys; sys.path.insert(0,sys.argv[1]); "
+             "ns=runpy.run_path(sys.argv[2]); "
+             "print(json.dumps(ns['installer_snapshot'](int(sys.argv[3]),ns['Path'](sys.argv[4]))))")
+    try:
+        result = subprocess.run([sys.executable, "-c", probe, str(Path(__file__).resolve().parents[2]),
+                                 str(Path(__file__).resolve()), str(pid), str(work / "install")],
+                                env=env, cwd=work, stdin=subprocess.DEVNULL,
+                                capture_output=True, text=True, check=True, timeout=10)
+        return json.loads(result.stdout)
+    except (subprocess.SubprocessError, OSError, ValueError):
+        # Child errors can embed command lines or paths; never forward them.
+        return {"diagnostics": "unavailable"}
+
+
+def run_nsis(artifact: str, destination: str, env: dict[str, str], work: Path, *,
+             artifact_size: int | None = None) -> None:
+    command = nsis_command(artifact, destination)
+    with (work / "native-smoke.log").open("ab") as log:
+        def record(phase: str, **data) -> None:
+            log.write((json.dumps({"installerPhase": phase, **data}) + "\n").encode("utf-8"))
+            log.flush()
+
+        record("starting", artifactBytes=artifact_size, installTimeoutSeconds=300,
+               workVolumeFreeBytes=shutil.disk_usage(work).free)
+        deadline = time.monotonic() + 300
+        process = subprocess.Popen(command, env=env, cwd=work, stdout=log, stderr=subprocess.STDOUT)
+        try:
+            try:
+                code = process.wait(timeout=30)
+            except subprocess.TimeoutExpired:
+                record("still-running", **{**installer_diagnostics(process.pid, env, work),
+                                          "workVolumeFreeBytes": shutil.disk_usage(work).free})
+                try:
+                    code = process.wait(timeout=max(0, deadline - time.monotonic()))
+                except subprocess.TimeoutExpired:
+                    record("timed-out", **{**installer_diagnostics(process.pid, env, work),
+                                          "workVolumeFreeBytes": shutil.disk_usage(work).free})
+                    raise subprocess.TimeoutExpired(command, 300) from None
+            if code != 0:
+                record("exited-nonzero", exitCode=code)
+                raise subprocess.CalledProcessError(code, command)
+            record("exited-zero")
+        except BaseException:
+            # Match subprocess.run's failure cleanup, never turn a kill into success.
+            if process.poll() is None:
+                process.kill()
+            process.wait(timeout=10)
+            raise
+
+
 def install_package(request: SmokeRequest, env: dict[str, str]) -> Path:
     install = request.work / "install"
     install.mkdir()
     if request.format == "nsis":
-        run_native(nsis_command(str(request.artifact), str(install)), env, request.work)
+        run_nsis(str(request.artifact), str(install), env, request.work,
+                 artifact_size=request.artifact.stat().st_size)
     elif request.format == "zip":
         admit_zip(request.artifact)
         if request.platform == "darwin":

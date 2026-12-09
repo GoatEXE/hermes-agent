@@ -95,6 +95,27 @@ test.runIf(process.platform !== 'win32')('an unpacked build prepares from the lo
   }
 })
 
+test('a DEB-only prepared package consumes its FPM receipt without AppImage or RPM inputs', async () => {
+  const inputs = fixture()
+  const fpm = path.join(inputs.out, 'fpm')
+  fs.mkdirSync(fpm)
+  const binary = path.join(fpm, 'fpm')
+  fs.writeFileSync(binary, 'prepared FPM fixture')
+  const manifest = await prepared.publishPackagingInputs({
+    ...inputs, target: 'linux-x64', formats: ['deb'],
+    toolsets: { sevenZip: inputs.sevenZip, icons: inputs.icons, fpm },
+  })
+  const result = prepared.readPackagingInputs(manifest, inputs.source, 'linux-x64')
+  assert.deepEqual(result.formats, ['deb'])
+  assert.equal(result.toolsets.fpm, fpm)
+  assert.equal(result.toolsets.appimage, undefined)
+  validatePreparedBuilderArgs(['--linux', 'deb', '--publish', 'never'], result)
+  assert.throws(() => validatePreparedBuilderArgs(['--linux', 'AppImage'], result), /run preparation again/)
+  assert.throws(() => validatePreparedBuilderArgs(['--linux', 'rpm'], result), /run preparation again/)
+  fs.writeFileSync(binary, 'changed FPM fixture')
+  assert.throws(() => prepared.readPackagingInputs(manifest, inputs.source, 'linux-x64'), /changed packaging input/)
+})
+
 test('packaged formats still require the archive and icon tools', async () => {
   const inputs = fixture()
   const manifest = await prepared.publishPackagingInputs({

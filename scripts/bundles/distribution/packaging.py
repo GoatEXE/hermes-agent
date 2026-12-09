@@ -12,7 +12,7 @@ from scripts.bundles.desktop_inputs import packaging_environment
 _PLANS = {
     "win32": (("nsis", ("--win", "nsis"), "nsis"), ("zip", ("--win", "zip"), "portable")),
     "darwin": (("dmg", ("--mac", "dmg"), "macos"), ("zip", ("--mac", "zip"), "macos")),
-    "linux": (("AppImage", ("--linux", "AppImage"), "linux"),),
+    "linux": (("deb", ("--linux", "deb"), "linux"),),
 }
 
 

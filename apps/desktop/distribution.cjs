@@ -39,9 +39,9 @@ function distributionProvider(raw) {
 function distributionBuilderConfig(official, raw, format, platform = process.platform) {
   const config = validateDistribution(raw)
   const identity = distributionIdentity(config)
-  if (!['nsis', 'zip', 'dmg', 'AppImage'].includes(format)) throw new Error('Invalid distribution package format')
+  if (!['nsis', 'zip', 'dmg', 'AppImage', 'deb'].includes(format)) throw new Error('Invalid distribution package format')
   const portable = platform === 'win32' && format === 'zip'
-  const publish = portable || format === 'AppImage' ? null : [distributionProvider(config)]
+  const publish = portable || ['AppImage', 'deb'].includes(format) ? null : [distributionProvider(config)]
   const win = { ...official.win, target: [format], executableName: identity.windowsExecutableName,
     extraResources: [], verifyUpdateCodeSignature: config.requireSignatures }
   if (!config.requireSignatures) win.sign = false
@@ -59,7 +59,8 @@ function distributionBuilderConfig(official, raw, format, platform = process.pla
     // NSIS builds have no App Installer registration, aliases or Store metadata.
     beforeBuild: async () => false,
     win,
-    linux: { ...official.linux, publish: null },
+    linux: { ...official.linux,
+      ...(['AppImage', 'deb'].includes(format) ? { target: [format] } : {}), publish: null },
     nsis: { oneClick: false, perMachine: false, allowToChangeInstallationDirectory: true,
       differentialPackage: true, deleteAppDataOnUninstall: false },
     mac: { ...official.mac, publish, extendInfo: { ...official.mac.extendInfo,
@@ -72,7 +73,7 @@ function distributionBuilderConfig(official, raw, format, platform = process.pla
 
 function distributionStamp(built, metadata, platform) {
   const config = validateDistribution(metadata.config)
-  if (!/^[a-f0-9]{64}$/.test(metadata.configSha256) || !['nsis', 'zip', 'dmg', 'AppImage'].includes(metadata.format) ||
+  if (!/^[a-f0-9]{64}$/.test(metadata.configSha256) || !['nsis', 'zip', 'dmg', 'AppImage', 'deb'].includes(metadata.format) ||
       built.payload !== 'bundled' || !['win32', 'darwin', 'linux'].includes(platform)) throw new Error('Invalid distribution stamp')
   const portable = platform === 'win32' && metadata.format === 'zip'
   const result = { ...built, source: 'build', branch: null, tag: `v${built.displayVersion}`,

@@ -84,15 +84,26 @@ describe('admitted GitHub distribution packaging', () => {
     expect(env).toEqual({ HERMES_HOME: '', HERMES_SHARED_AUTH_DIR: '', HERMES_DESKTOP_USER_DATA_DIR: '',
       HERMES_DATA_DIR_SUFFIX: '-example-preview' })
   })
-  it('packages Linux AppImage only as an externally updated payload with no Linux feed', () => {
+  it.each(['AppImage', 'deb'])('packages Linux %s as an externally updated payload with no Linux feed', async format => {
     const { distributionBuilderConfig } = require('../distribution.cjs')
-    const built = distributionBuilderConfig(require('../electron-builder.config.cjs'), config, 'AppImage')
+    const built = distributionBuilderConfig(require('../electron-builder.config.cjs'), config, format, 'linux')
+    expect(built.publish).toBeNull()
     expect(built.linux.publish).toBeNull()
+    expect(built.linux.target).toEqual([format])
+    expect(built.appId).toBe(config.identity.appId)
+    expect(built.extraMetadata.desktopName).toBe(config.identity.appId)
+    expect(built.protocols[0].schemes).toEqual([config.identity.cliName])
+    expect(() => validatePreparedBuilderArgs(['--linux', format],
+      { formats: [format], target: 'linux-x64' })).not.toThrow()
+    const { validateConfiguration } = await import('app-builder-lib/internal')
+    await expect(validateConfiguration(built, { isEnabled: false })).resolves.toBeUndefined()
     const stamp = buildStampPayload({ commit: 'a'.repeat(40), source: 'ci', dirty: false },
       { HERMES_DESKTOP_VARIANT: 'bundled', HERMES_PAYLOAD_VERSION: '1.2.3-nightly.1' }, 'linux',
       { runtime: { commands: { hermes: 'bin/example-preview' } } },
-      { config, configSha256: 'b'.repeat(64), format: 'AppImage' })
+      { config, configSha256: 'b'.repeat(64), format })
     expect(stamp.updateMechanism).toBe('external')
+    expect(stamp.releaseDistribution).toEqual({ config, configSha256: 'b'.repeat(64), format,
+      signingStatus: 'unsigned-manual-preview' })
   })
   it('publishes Mac ZIP metadata but never a portable Windows ZIP updater feed', () => {
     const { distributionBuilderConfig } = require('../distribution.cjs')

@@ -88,7 +88,7 @@ async function preparePackagingTools({ source, out, cache, target = `${process.p
   const baseConfig = require(path.join(source, 'apps/desktop/electron-builder.config.cjs'))
   const distribution = distributionConfig ? readDistributionInput(distributionConfig) : null
   const config = distribution ? distributionPolicy.distributionBuilderConfig(baseConfig, distribution.config,
-    process.platform === 'win32' ? 'nsis' : process.platform === 'linux' ? 'AppImage' : 'dmg') : baseConfig
+    process.platform === 'win32' ? 'nsis' : process.platform === 'linux' ? 'deb' : 'dmg') : baseConfig
   formats ??= process.platform === 'win32' ? ['msix'] : process.platform === 'darwin' ? ['dmg', 'zip'] : ['AppImage']
   if (process.env.CUSTOM_DMGBUILD_PATH) throw new Error('Preparation must select the pinned dmgbuild supplier, not CUSTOM_DMGBUILD_PATH')
   const supported = process.platform === 'win32' ? ['dir', 'nsis', 'msix', 'zip'] : process.platform === 'darwin' ? ['dir', 'dmg', 'zip'] : ['dir', 'AppImage', 'deb', 'rpm', 'zip']

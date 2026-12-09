@@ -39,6 +39,18 @@ describe('explicit distribution update owner', () => {
     expect(mac).toHaveBeenCalled()
     expect(nsis).not.toHaveBeenCalled()
   })
+  it.each(['AppImage', 'deb'] as const)('keeps Linux %s external even when signatures are required', async format => {
+    const release = { ...metadata, format }
+    expect(parseReleaseDistribution({ releaseDistribution: release })).toEqual(release)
+    const nsis = vi.fn()
+    const mac = vi.fn()
+    const strategy = createDistributionStrategy(release, 'linux', deps, { nsis, mac })
+    expect(strategy.mechanism).toBe('external')
+    await expect(strategy.check()).resolves.toMatchObject({ supported: false })
+    await expect(strategy.apply()).resolves.toMatchObject({ manual: true })
+    expect(nsis).not.toHaveBeenCalled()
+    expect(mac).not.toHaveBeenCalled()
+  })
   it('rejects malformed claimed distribution instead of silently using the official update path', () => {
     expect(() => parseReleaseDistribution({ releaseDistribution: { ...metadata, config: { ...metadata.config, feedUrl: 'https://upstream.invalid' } } })).toThrow()
     expect(() => parseReleaseDistribution({ releaseDistribution: { ...metadata, configSha256: 'bad' } })).toThrow()

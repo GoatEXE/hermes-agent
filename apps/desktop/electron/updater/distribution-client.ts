@@ -12,7 +12,7 @@ export function parseReleaseDistribution(stamp: unknown): ReleaseDistribution | 
   const value = stamp.releaseDistribution as ReleaseDistribution
   policy.validateDistribution(value?.config)
 
-  if (!/^[a-f0-9]{64}$/.test(value.configSha256) || !['nsis', 'zip', 'dmg', 'AppImage'].includes(value.format) ||
+  if (!/^[a-f0-9]{64}$/.test(value.configSha256) || !['nsis', 'zip', 'dmg', 'AppImage', 'deb'].includes(value.format) ||
       value.signingStatus !== (value.config.requireSignatures ? 'required' : 'unsigned-manual-preview')) {
     throw new Error('Invalid release distribution metadata')
   }

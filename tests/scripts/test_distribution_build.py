@@ -110,7 +110,7 @@ def test_distribution_cli_admits_the_parameter_and_fails_before_acquisition_on_b
 @pytest.mark.parametrize("target,flag,formats,outputs", [
     ("win32-x64", "--win", ["nsis", "zip"], ["nsis", "portable"]),
     ("darwin-arm64", "--mac", ["dmg", "zip"], ["macos", "macos"]),
-    ("linux-x64", "--linux", ["AppImage"], ["linux"]),
+    ("linux-x64", "--linux", ["deb"], ["linux"]),
 ])
 def test_distribution_packaging_builds_separate_format_stamps(tmp_path, monkeypatch, target, flag, formats, outputs):
     from scripts.bundles.distribution import packaging as distribution_build
@@ -129,6 +129,9 @@ def test_distribution_packaging_builds_separate_format_stamps(tmp_path, monkeypa
     prepared = SimpleNamespace(request=request, node=Path("node"), native=tmp_path / "native", packager=tmp_path / "packager.json")
     commands = []
     monkeypatch.setattr(distribution_build, "run", lambda argv, **kwargs: commands.append(argv))
+    preparation = distribution_build.preparation_arguments(request)
+    assert preparation == ["--distribution-config", str(file),
+                           *[arg for fmt in formats for arg in ("--format", fmt)]]
     distribution_build.package_distribution(prepared, {}, icons)
     stamps = [row for row in commands if "scripts/write-build-stamp.mjs" in row]
     builders = [row for row in commands if "scripts/run-electron-builder.mjs" in row]

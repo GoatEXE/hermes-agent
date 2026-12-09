@@ -14,7 +14,7 @@ export interface DistributionConfig {
 export interface ReleaseDistribution {
   config: DistributionConfig
   configSha256: string
-  format: 'nsis' | 'zip' | 'dmg' | 'AppImage'
+  format: 'nsis' | 'zip' | 'dmg' | 'AppImage' | 'deb'
   signingStatus: 'required' | 'unsigned-manual-preview'
 }
 export function validateDistribution(value: unknown): DistributionConfig

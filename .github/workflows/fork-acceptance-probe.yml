@@ -61,7 +61,10 @@ env:
 # deliberately differ: these receipts must never enter release assembly.
 jobs:
   source:
-    if: github.event_name == 'workflow_dispatch' && github.repository == 'GoatEXE/hermes-agent' && github.ref == 'refs/heads/feat/bitwarden-vault-secrets'
+    if: >-
+      github.event_name == 'workflow_dispatch' && github.repository == 'GoatEXE/hermes-agent' &&
+      (github.ref == 'refs/heads/feat/bitwarden-vault-secrets' ||
+       (github.ref == 'refs/heads/diagnostic/windows-installer' && inputs.mode == 'packages' && inputs.package_target == 'windows-exe'))
     name: Admit trusted source bytes (diagnostic reuse only)
     runs-on: ubuntu-24.04
     timeout-minutes: 30
@@ -133,6 +136,9 @@ jobs:
           SOURCE_RUN_ID: ${{ inputs.source_run_id }}
           SOURCE_COMMIT: ${{ inputs.source_commit }}
           SOURCE_VERSION: ${{ inputs.source_version }}
+          HARNESS_REF: ${{ github.ref }}
+          PROBE_MODE: ${{ inputs.mode }}
+          PACKAGE_TARGET: ${{ inputs.package_target }}
         run: |
           set -euo pipefail
           python3 -S - <<'PY'
@@ -144,6 +150,9 @@ jobs:
           run_id = os.environ['SOURCE_RUN_ID']
           commit = os.environ['SOURCE_COMMIT']
           version = os.environ['SOURCE_VERSION']
+          windows_preview = os.environ['HARNESS_REF'] == 'refs/heads/diagnostic/windows-installer'
+          if windows_preview and (os.environ['PROBE_MODE'] != 'packages' or os.environ['PACKAGE_TARGET'] != 'windows-exe'):
+              raise SystemExit('Windows preview reuse requires the EXE-only package mode')
           patterns = (
               (run_id, r'[1-9][0-9]{0,18}'),
               (commit, r'[0-9a-f]{40}'),
@@ -178,9 +187,9 @@ jobs:
           run = read_api(base)
           expected = {
               'id': int(run_id),
-              'head_branch': 'feat/bitwarden-vault-secrets',
+              'head_branch': 'diagnostic/windows-installer' if windows_preview else 'feat/bitwarden-vault-secrets',
               'path': '.github/workflows/fork-nightly.yml',
-              'event': 'push',
+              'event': 'workflow_dispatch' if windows_preview else 'push',
           }
           if any(run.get(key) != value for key, value in expected.items()):
               raise SystemExit('Source run identity, workflow, branch or event mismatch')
@@ -198,13 +207,14 @@ jobs:
               if not batch['jobs'] or len(jobs) > batch['total_count'] or page >= 100:
                   raise SystemExit('Incomplete source-job pagination')
               page += 1
-          for name in ('Native build (windows)', 'Native build (macos)'):
+          required_builds = ('Native build (windows)',) if windows_preview else ('Native build (windows)', 'Native build (macos)')
+          for name in required_builds:
               matches = [job for job in jobs if job['name'] == name]
               if len(matches) != 1 or matches[0]['conclusion'] != 'success':
                   raise SystemExit(f'Required source job not uniquely successful: {name}')
           with open(os.environ['GITHUB_OUTPUT'], 'a', encoding='utf-8') as output:
               output.write(f'run-id={run_id}\ncommit={commit}\nversion={version}\n')
-          print('Validated own-fork push run and both successful native-build jobs; not release acceptance.')
+          print('Validated own-fork source run and required successful native-build jobs; not release acceptance.')
           PY
       - uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a # v7.0.1
         with:
@@ -325,7 +335,10 @@ jobs:
           retention-days: 14
 
   probe:
-    if: github.event_name == 'workflow_dispatch' && github.repository == 'GoatEXE/hermes-agent' && github.ref == 'refs/heads/feat/bitwarden-vault-secrets' && inputs.mode == 'packages'
+    if: >-
+      github.event_name == 'workflow_dispatch' && github.repository == 'GoatEXE/hermes-agent' && inputs.mode == 'packages' &&
+      (github.ref == 'refs/heads/feat/bitwarden-vault-secrets' ||
+       (github.ref == 'refs/heads/diagnostic/windows-installer' && inputs.package_target == 'windows-exe'))
     needs: source
     strategy:
       fail-fast: false
@@ -362,6 +375,15 @@ jobs:
           save-tools-cache: 'false'
           save-python-cache: 'false'
           save-node-cache: 'false'
+      - name: Require the real Windows observer runtime before downloading packages
+        if: runner.os == 'Windows'
+        run: |
+          set -euo pipefail
+          python - <<'PY'
+          from scripts.fork_release.smoke import windows_observer_descriptor
+          windows_observer_descriptor()
+          print('Native Windows observer runtime admitted.')
+          PY
       - name: Download exact admitted source-run artifact (missing or expired fails)
         uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
         with:
@@ -429,4 +451,4 @@ jobs:
             ${{ runner.temp }}/probe-smoke/native-smoke.log
             ${{ runner.temp }}/probe-harness.log
           if-no-files-found: warn
-          retention-days: 14
+          retention-days: ${{ github.ref == 'refs/heads/diagnostic/windows-installer' && 1 || 14 }}

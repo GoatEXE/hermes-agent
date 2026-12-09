@@ -1,0 +1,10 @@
+{
+  "schemaVersion": 1,
+  "repository": "GoatEXE/hermes-agent",
+  "sourceCommit": "ee10096dcef53fa2ee3495775e01ae0ef5fe819d",
+  "artifact": "HermesBitwardenPreview-0.0.0-nightly.20261209181421-linux-amd64.deb",
+  "sha256": "b39291dff23c1923ed52bc4acd41329db96cffdef7c0ac67d38b57ba6d92babf",
+  "configSha256": "8edcdde8127213f1f44fb4ed6531899916e6e0536ecf9d5136cc7a0cc714e110",
+  "displayVersion": "0.0.0-nightly.20261209181421",
+  "stagingTag": "ubuntu-deb-verification-20261209"
+}

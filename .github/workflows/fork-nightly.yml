@@ -25,7 +25,10 @@ env:
 
 jobs:
   metadata:
-    if: github.repository == 'GoatEXE/hermes-agent' && github.ref == 'refs/heads/feat/bitwarden-vault-secrets'
+    if: >-
+      github.repository == 'GoatEXE/hermes-agent' &&
+      (github.ref == 'refs/heads/feat/bitwarden-vault-secrets' ||
+       (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/diagnostic/windows-installer'))
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     outputs:
@@ -55,18 +58,18 @@ jobs:
             --run-number "$GITHUB_RUN_NUMBER" >> "$GITHUB_OUTPUT"
 
   native:
-    if: github.repository == 'GoatEXE/hermes-agent' && github.ref == 'refs/heads/feat/bitwarden-vault-secrets'
+    if: >-
+      github.repository == 'GoatEXE/hermes-agent' &&
+      (github.ref == 'refs/heads/feat/bitwarden-vault-secrets' ||
+       (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/diagnostic/windows-installer'))
     needs: metadata
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - id: windows
-            os: windows-2025
-            platform: win32
-          - id: macos
-            os: macos-15
-            platform: darwin
+        include: >-
+          ${{ fromJSON(github.ref == 'refs/heads/diagnostic/windows-installer' &&
+          '[{"id":"windows","os":"windows-2025","platform":"win32"}]' ||
+          '[{"id":"windows","os":"windows-2025","platform":"win32"},{"id":"macos","os":"macos-15","platform":"darwin"}]') }}
     name: Native build (${{ matrix.id }})
     runs-on: ${{ matrix.os }}
     timeout-minutes: 180
@@ -138,7 +141,7 @@ jobs:
           name: fork-native-assets-${{ matrix.id }}
           path: ${{ runner.temp }}/native-assets/*
           if-no-files-found: error
-          retention-days: 14
+          retention-days: ${{ github.ref == 'refs/heads/diagnostic/windows-installer' && 1 || 14 }}
       - name: Preserve diagnostic logs even on failure (never publish these)
         if: always()
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
@@ -146,31 +149,21 @@ jobs:
           name: fork-native-logs-${{ matrix.id }}
           path: ${{ runner.temp }}/nightly-logs/*.log
           if-no-files-found: warn
-          retention-days: 14
+          retention-days: ${{ github.ref == 'refs/heads/diagnostic/windows-installer' && 1 || 14 }}
 
   smoke:
-    if: github.repository == 'GoatEXE/hermes-agent' && github.ref == 'refs/heads/feat/bitwarden-vault-secrets'
+    if: >-
+      github.repository == 'GoatEXE/hermes-agent' &&
+      (github.ref == 'refs/heads/feat/bitwarden-vault-secrets' ||
+       (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/diagnostic/windows-installer'))
     needs: [metadata, native]
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - id: windows-exe
-            os: windows-2025
-            build: windows
-            suffix: win-x64.exe
-          - id: windows-zip
-            os: windows-2025
-            build: windows
-            suffix: win-x64-portable.zip
-          - id: macos-dmg
-            os: macos-15
-            build: macos
-            suffix: mac-arm64.dmg
-          - id: macos-zip
-            os: macos-15
-            build: macos
-            suffix: mac-arm64.zip
+        include: >-
+          ${{ fromJSON(github.ref == 'refs/heads/diagnostic/windows-installer' &&
+          '[{"id":"windows-exe","os":"windows-2025","build":"windows","suffix":"win-x64.exe"}]' ||
+          '[{"id":"windows-exe","os":"windows-2025","build":"windows","suffix":"win-x64.exe"},{"id":"windows-zip","os":"windows-2025","build":"windows","suffix":"win-x64-portable.zip"},{"id":"macos-dmg","os":"macos-15","build":"macos","suffix":"mac-arm64.dmg"},{"id":"macos-zip","os":"macos-15","build":"macos","suffix":"mac-arm64.zip"}]') }}
     # One format per fresh hosted OS account; never reuse or delete an old profile.
     name: Fresh native installation (${{ matrix.id }})
     runs-on: ${{ matrix.os }}
@@ -218,7 +211,7 @@ jobs:
           name: fork-native-proofs-${{ matrix.id }}
           path: ${{ runner.temp }}/proofs/${{ matrix.id }}.json
           if-no-files-found: error
-          retention-days: 14
+          retention-days: ${{ github.ref == 'refs/heads/diagnostic/windows-installer' && 1 || 14 }}
       - name: Preserve installation diagnostics even on failure
         if: always()
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
@@ -228,7 +221,7 @@ jobs:
             ${{ runner.temp }}/nightly-logs/*.log
             ${{ runner.temp }}/native-smoke/native-smoke.log
           if-no-files-found: warn
-          retention-days: 14
+          retention-days: ${{ github.ref == 'refs/heads/diagnostic/windows-installer' && 1 || 14 }}
 
   publish:
     if: github.repository == 'GoatEXE/hermes-agent' && github.ref == 'refs/heads/feat/bitwarden-vault-secrets'

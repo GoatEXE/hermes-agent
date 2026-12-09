@@ -35,15 +35,15 @@ on:
         default: macos-15
       source_run_id:
         description: Successful native-build source run ID (positive integer)
-        required: true
+        required: false
         type: string
       source_commit:
         description: Exact source package commit (full 40-character hexadecimal SHA)
-        required: true
+        required: false
         type: string
       source_version:
         description: Exact package version (canonical X.Y.Z-nightly.N; no v prefix)
-        required: true
+        required: false
         type: string
 
 permissions:
@@ -428,5 +428,120 @@ jobs:
             ${{ runner.temp }}/probe-receipts/${{ matrix.id }}-provenance.json
             ${{ runner.temp }}/probe-smoke/native-smoke.log
             ${{ runner.temp }}/probe-harness.log
+          if-no-files-found: warn
+          retention-days: 14
+
+  ubuntu-deb:
+    permissions:
+      contents: read
+    concurrency:
+      group: fork-ubuntu-deb-diagnostic
+      cancel-in-progress: false
+    if: github.event_name == 'workflow_dispatch' && github.repository == 'GoatEXE/hermes-agent' && github.ref == 'refs/heads/diagnostic/ubuntu-deb-verification'
+    runs-on: ubuntu-22.04
+    timeout-minutes: 30
+    steps:
+      - name: Isolate state before tool setup and project imports
+        run: |
+          set -euo pipefail
+          test "$(uname -m)" = x86_64
+          test "$RUNNER_ARCH" = X64
+          root="$RUNNER_TEMP/ubuntu-deb-diagnostic"
+          mkdir -p "$root/harness-home" "$root/harness-hermes" "$root/runtime" "$root/assets" "$root/receipts"
+          printf 'HOME=%s/harness-home\nHERMES_HOME=%s/harness-hermes\nHERMES_RUNTIME_DIR=%s/runtime\nDIAGNOSTIC_ROOT=%s\n' \
+            "$root" "$root" "$root" "$root" >> "$GITHUB_ENV"
+      - uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Select a supported bootstrap interpreter
+        uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+        with:
+          python-version: '3.12'
+      - name: Download exact locally built bytes from unpublished fork staging
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          python - <<'PY'
+          import hashlib
+          import json
+          import os
+          from pathlib import Path
+          import subprocess
+
+          manifest = json.loads(Path('scripts/fork_release/ubuntu-diagnostic-package.json').read_text())
+          if manifest['repository'] != 'GoatEXE/hermes-agent':
+              raise SystemExit('Unexpected staging repository')
+          tag = manifest['stagingTag']
+          result = subprocess.run(['gh', 'api', 'repos/GoatEXE/hermes-agent/releases/475718011'],
+                                  capture_output=True, text=True, check=True)
+          release = json.loads(result.stdout)
+          assets = [asset for asset in release['assets'] if asset['name'] == manifest['artifact']]
+          if (release['id'] != 475718011 or release['tag_name'] != tag or
+                  release['draft'] is not True or release['prerelease'] is not True or
+                  release['target_commitish'] != manifest['sourceCommit'] or len(assets) != 1 or
+                  assets[0]['state'] != 'uploaded' or assets[0]['digest'] != 'sha256:' + manifest['sha256']):
+              raise SystemExit('Unpublished staging custody check failed')
+          destination = Path(os.environ['DIAGNOSTIC_ROOT']) / 'assets'
+          with (Path(os.environ['DIAGNOSTIC_ROOT']) / 'download-private.log').open('w') as log:
+              subprocess.run(['gh', 'release', 'download', tag, '--repo', 'GoatEXE/hermes-agent',
+                              '--pattern', manifest['artifact'], '--dir', str(destination)],
+                             check=True, stdout=log, stderr=subprocess.STDOUT)
+          artifact = destination / manifest['artifact']
+          with artifact.open('rb') as stream:
+              actual = hashlib.file_digest(stream, 'sha256').hexdigest()
+          if actual != manifest['sha256']:
+              raise SystemExit('Downloaded DEB digest differs from the local final bytes')
+          print('Exact locally built DEB downloaded; staging remains unpublished.')
+          PY
+      - uses: ./.github/actions/setup-pm
+        id: pm
+        with:
+          toolchain: all
+          test-environment: 'true'
+          extras: '[]'
+          archive-inputs: 'false'
+          save-tools-cache: 'false'
+          save-python-cache: 'false'
+          save-node-cache: 'false'
+      - name: Exercise diagnostic admission contracts
+        env:
+          HERMES_PYTHON: ${{ steps.pm.outputs.python-path }}
+        run: |
+          set -euo pipefail
+          scripts/run_tests.sh tests/scripts/fork_release/test_ubuntu_diagnostic.py --file-retries 0 -- -q
+      - name: Prepare locked tests-js dependencies
+        run: |
+          set -euo pipefail
+          node scripts/build/node-deps.mjs --source "$PWD" --workspace tests-js
+      - name: Install actual package and desktop test libraries
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends xvfb xauth dbus-x11 libasound2 libgbm1
+          artifact=$(python -c 'import json; print(json.load(open("scripts/fork_release/ubuntu-diagnostic-package.json"))["artifact"])')
+          sudo apt-get install -y --no-install-recommends "$DIAGNOSTIC_ROOT/assets/$artifact"
+          test "$(dpkg-query -W -f='${Status}' hermesbitwardenpreview)" = 'install ok installed'
+      - name: Verify native installed application without disabling its sandbox
+        run: |
+          set -euo pipefail
+          test "$(id -u)" != 0
+          unshare -Ur true
+          artifact=$(python -c 'import json; print(json.load(open("scripts/fork_release/ubuntu-diagnostic-package.json"))["artifact"])')
+          dbus-run-session -- xvfb-run -a python -m scripts.fork_release.ubuntu_diagnostic \
+            --artifact "$DIAGNOSTIC_ROOT/assets/$artifact" \
+            --manifest scripts/fork_release/ubuntu-diagnostic-package.json \
+            --work "$DIAGNOSTIC_ROOT/installed-app" \
+            --out "$DIAGNOSTIC_ROOT/receipts/ubuntu-deb.json"
+      - name: Retain sanitized proof and empty-profile screenshot only
+        if: always()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: diagnostic-ubuntu-deb-${{ github.run_id }}
+          path: |
+            ${{ env.DIAGNOSTIC_ROOT }}/receipts/ubuntu-deb.json
+            ${{ env.DIAGNOSTIC_ROOT }}/installed-app/installed-window.png
+            ${{ env.DIAGNOSTIC_ROOT }}/installed-app/driver-diagnostic.json
           if-no-files-found: warn
           retention-days: 14

@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import childProcess from 'node:child_process'
 import fs from 'node:fs'
-import { createRequire } from 'node:module'
+import { createRequire, syncBuiltinESMExports } from 'node:module'
 import os from 'node:os'
 import path from 'node:path'
 import { pathToFileURL } from 'node:url'
@@ -23,7 +23,7 @@ function preparedPython() {
   return configured
 }
 
-function fixture() {
+function fixture(native = false) {
   const python = preparedPython()
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'mac-digest-order-'))
   const app = path.join(root, 'Hermes.app')
@@ -39,6 +39,21 @@ function fixture() {
     bytes.writeUInt32LE(0xfeedfacf)
     bytes.writeUInt32LE(0x100000c, 4)
     fs.writeFileSync(binary, bytes)
+  }
+  if (native) {
+    childProcess.execFileSync('clang', ['-x', 'c', '-', '-o', binaries[0]], {
+      input: 'int main(void) { return 0; }', timeout: 30000
+    })
+    childProcess.execFileSync('codesign', ['--remove-signature', binaries[0]])
+    for (const binary of binaries.slice(1)) fs.copyFileSync(binaries[0], binary)
+    for (const bundle of [app, nested]) {
+      const executable = bundle === app ? 'Hermes' : 'Chromium'
+      fs.writeFileSync(path.join(bundle, 'Contents', 'Info.plist'), `<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict><key>CFBundleIdentifier</key><string>com.example.${executable}</string>
+<key>CFBundleExecutable</key><string>${executable}</string><key>CFBundlePackageType</key><string>APPL</string>
+<key>CFBundleVersion</key><string>1</string></dict></plist>`)
+    }
   }
   const ignored = path.join(tools, 'python', 'non-macho.bin')
   fs.writeFileSync(ignored, Buffer.alloc(64))
@@ -141,6 +156,125 @@ test('builder dispatch refreshes real facts after every payload signature and be
     }
   } finally {
     native.mockRestore()
+    vi.unstubAllEnvs()
+    fs.rmSync(f.root, { recursive: true, force: true })
+  }
+}, 30000)
+
+test.skipIf(process.platform !== 'darwin')('free distribution dispatch signs after packing without certificate discovery', async () => {
+  const f = fixture()
+  const { distributionBuilderConfig } = require('../distribution.cjs')
+  const raw = require('../../../scripts/fork_release/distribution.json')
+  const originalSign = MacPackager.prototype.sign
+  const events = []
+  const built = distributionBuilderConfig({ ...config, afterPack: async () => { events.push('packed') } }, raw, 'dmg', 'darwin')
+  const packager = {
+    config: built, appInfo: { type: 'module', productFilename: 'Hermes' },
+    info: { getWorkspaceRoot: async () => repo },
+    buildResourcesDir: path.join(desktop, 'build'), resourceList: Promise.resolve([]),
+    getResource: async value => path.resolve(desktop, value), expandArch: value => [value],
+    getPlatformConfig: () => ({ config: built.mac }),
+    codeSigningInfo: { get value() { assert.fail('free signing must not initialize a certificate keychain') } },
+    doSign: MacPackager.prototype.doSign,
+    sign: MacPackager.prototype.sign
+  }
+  packager.helper = new MacTargetHelper(packager)
+  armEnvironment(f)
+  vi.stubEnv('CSC_NAME', 'Developer ID Application: A-Certificate (TEAM)')
+  vi.stubEnv('HERMES_MAC_SIGNATURE_CACHE', path.join(f.root, 'must-not-use-cache'))
+  const calls = []
+  const native = vi.spyOn(childProcess, 'execFile').mockImplementation((file, args, options, callback) => {
+    callback ??= options
+    try {
+      assert.equal(path.basename(file), 'codesign')
+      if (args.includes('--sign')) {
+        const target = args.at(-1)
+        assert.equal(args[args.indexOf('--sign') + 1], '-')
+        assert.ok(!args.includes('--keychain') && !args.includes('--deep'))
+        if (target !== f.app && fs.statSync(target).isFile()) fs.appendFileSync(target, 'signature mutation')
+        if (target === f.app) {
+          const facts = JSON.parse(fs.readFileSync(f.facts, 'utf8'))
+          const digests = JSON.parse(f.py('from pathlib import Path; import sys,json; from pm.store import tree_digest; root=Path(sys.argv[1]); print(json.dumps({name:tree_digest(root/"tools"/name) for name in ("python","chromium")}))'))
+          for (const [name, digest] of Object.entries(digests)) assert.equal(facts.packages[name].digest, digest)
+        }
+        calls.push(target)
+      }
+      callback(null, '', '')
+    } catch (error) { callback(error, '', '') }
+    return undefined
+  })
+  syncBuiltinESMExports()
+  try {
+    // The configured hook arms the instance; builder's real post-fuses dispatch uses it.
+    assert.equal(typeof built.afterPack, 'function', 'free distribution needs an explicit post-pack signing adapter')
+    await built.afterPack({ electronPlatformName: 'darwin', packager })
+    assert.deepEqual(events, ['packed'])
+    assert.deepEqual(calls, [], 'packing must not sign before builder applies fuses')
+    const didSign = await MacPackager.prototype.signApp.call(packager,
+      { appOutDir: f.root, arch: Arch.arm64, electronPlatformName: 'darwin' }, true)
+    assert.equal(didSign, true)
+    assert.equal(calls.at(-1), f.app)
+    assert.deepEqual(calls.toSorted(), [...f.binaries, f.nested, f.app].toSorted())
+    assert.equal(MacPackager.prototype.sign, originalSign, 'the official signer on other packager instances stays untouched')
+    await assert.rejects(packager.sign(f.app, null, Arch.arm64, 'mas'), /only supports mac targets/)
+    assert.equal(fs.existsSync(path.join(f.root, 'must-not-use-cache')), false)
+    assert.equal(built.afterSign, undefined)
+    assert.equal(built.artifactBuildCompleted, undefined)
+  } finally {
+    native.mockRestore()
+    syncBuiltinESMExports()
+    vi.unstubAllEnvs()
+    fs.rmSync(f.root, { recursive: true, force: true })
+  }
+}, 30000)
+
+test.skipIf(process.platform !== 'darwin')('native free distribution seals main and nested code with final tool hashes', async () => {
+  const f = fixture(true)
+  const { distributionBuilderConfig } = require('../distribution.cjs')
+  const raw = require('../../../scripts/fork_release/distribution.json')
+  const built = distributionBuilderConfig({ ...config, afterPack: async () => {} }, raw, 'dmg', 'darwin')
+  const packager = {
+    config: built, appInfo: { type: 'module', productFilename: 'Hermes' },
+    info: { getWorkspaceRoot: async () => repo },
+    buildResourcesDir: path.join(desktop, 'build'), resourceList: Promise.resolve([]),
+    getResource: async value => path.resolve(desktop, value), expandArch: value => [value],
+    codeSigningInfo: { get value() { assert.fail('native free signing must never initialize a keychain') } },
+    doSign: MacPackager.prototype.doSign, sign: MacPackager.prototype.sign,
+    getPlatformConfig: () => ({ config: built.mac })
+  }
+  packager.helper = new MacTargetHelper(packager)
+  const verify = () => childProcess.spawnSync('codesign', ['--verify', '--deep', '--strict', '--verbose=2', f.app], { encoding: 'utf8' })
+  armEnvironment(f)
+  vi.stubEnv('CSC_NAME', 'A-Certificate')
+  vi.stubEnv('HERMES_MAC_SIGNATURE_CACHE', path.join(f.root, 'must-not-use-cache'))
+  try {
+    assert.notEqual(verify().status, 0, 'the unsigned fixture must fail native verification')
+    await built.afterPack({ electronPlatformName: 'darwin', packager })
+    await MacPackager.prototype.signApp.call(packager,
+      { appOutDir: f.root, arch: Arch.arm64, electronPlatformName: 'darwin' }, true)
+    const verified = verify()
+    assert.equal(verified.status, 0, verified.stderr)
+    const details = childProcess.spawnSync('codesign', ['--display', '--verbose=4', f.app], { encoding: 'utf8' })
+    assert.match(details.stderr, /Signature=adhoc/)
+    assert.match(details.stderr, /flags=.*runtime/)
+    assert.match(details.stderr, /TeamIdentifier=not set/)
+    for (const binary of f.binaries) childProcess.execFileSync('codesign', ['--verify', '--strict', binary])
+    const factsBytes = fs.readFileSync(f.facts)
+    const facts = JSON.parse(factsBytes)
+    const digests = JSON.parse(f.py('from pathlib import Path; import sys,json; from pm.store import tree_digest; root=Path(sys.argv[1]); print(json.dumps({name:tree_digest(root/"tools"/name) for name in ("python","chromium")}))'))
+    for (const [name, digest] of Object.entries(digests)) {
+      assert.notEqual(digest, f.initial.packages[name].digest)
+      assert.equal(facts.packages[name].digest, digest)
+    }
+    // Metadata is covered by the outer seal, not just internally self-consistent.
+    fs.appendFileSync(f.facts, ' ')
+    assert.notEqual(verify().status, 0)
+    fs.writeFileSync(f.facts, factsBytes)
+    assert.equal(verify().status, 0)
+    fs.appendFileSync(f.binaries[2], 'tampered nested code')
+    assert.notEqual(verify().status, 0, 'deep verification must reject damaged nested code')
+    assert.equal(fs.existsSync(path.join(f.root, 'must-not-use-cache')), false)
+  } finally {
     vi.unstubAllEnvs()
     fs.rmSync(f.root, { recursive: true, force: true })
   }

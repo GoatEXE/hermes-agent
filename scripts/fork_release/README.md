@@ -14,11 +14,23 @@ unique `v0.0.0-nightly.N` tag from its run number.
 - Linux publication is pending native install/launch acceptance. The available
   AppImage build path is not evidence of Linux feature support.
 
-The checked-in policy explicitly sets `requireSignatures: false`. These are
-**unsigned manual previews**, not signed or notarized production releases.
-Automatic updates are disabled, including on macOS. Feeds and blockmaps do not
-establish signing or update readiness. Normal SmartScreen/Gatekeeper approval
-may be required; do not disable operating-system protections globally.
+The checked-in policy explicitly sets `requireSignatures: false`. These remain
+**manual previews without publisher signing or notarization**, not trusted
+production releases. macOS bundles receive a free ad-hoc signature
+(`identity: '-'`), including nested code and a final outer resource seal; no Apple developer
+account, certificate, keychain discovery, or notary credentials are used. The
+fork's post-pack adapter binds only the current packager instance and signs at
+builder's post-fuses signing phase, reusing the official entitlement/ignore
+policy. Tool hashes are refreshed after child signatures and before the outer
+seal. This adapter deliberately bypasses the pinned builder's certificate
+selection: its `'-'` qualifier can otherwise match a certificate name containing
+a hyphen. Signature caching and notarization-only wheel/Chromium signing are
+disabled in this lane.
+
+Automatic updates remain disabled, including on macOS. Ad-hoc signature validity
+does **not** establish Gatekeeper acceptance or notarization. Feeds and blockmaps
+do not establish signing or update readiness. Preserve quarantine and do not
+disable operating-system protections globally. Windows previews remain unsigned.
 
 The diagnostic artifact-reuse workflow can select any one of these four formats
 with `package_target`, or all four with the default `all`. It never publishes;

@@ -21,6 +21,7 @@ import time
 import shutil
 
 from scripts.bundles.distribution import bundle_environment, validate_config
+from hermes_platform.resolver.core import locate_command
 
 
 def admit_actions(env: dict[str, str]) -> None:
@@ -255,6 +256,25 @@ def discover_install(install: Path, config: dict, platform: str) -> tuple[Path, 
         if not candidate.exists() or not candidate.resolve().is_relative_to(install.resolve()):
             raise ValueError("missing or escaping installed executable/resources")
     return exe.resolve(), resources.resolve()
+
+
+def validate_macos_signature(app: Path, app_id: str) -> None:
+    """Ad-hoc previews still require an intact resource seal and the fork identity."""
+    seal = app / "Contents/_CodeSignature/CodeResources"
+    if (not seal.is_file() or seal.is_symlink()
+            or not seal.resolve().is_relative_to(app.resolve())):
+        raise ValueError("installed mac application signature resource seal is missing")
+    command = locate_command("codesign").command
+    if not command:
+        raise ValueError("mac application signature verification requires codesign")
+    verified = subprocess.run([*command, "--verify", "--deep", "--strict", str(app)],
+                              capture_output=True, timeout=120, check=False)
+    if verified.returncode:
+        raise ValueError("installed mac application signature verification failed")
+    details = subprocess.run([*command, "--display", "--verbose=4", str(app)],
+                             capture_output=True, text=True, timeout=30, check=False)
+    if details.returncode or f"Identifier={app_id}" not in details.stderr.splitlines():
+        raise ValueError("installed mac application signing identity differs")
 
 
 def make_receipt(request: SmokeRequest, arch: str, stamp: dict, artifact_sha256: str,
@@ -553,6 +573,8 @@ def execute_smoke(request: SmokeRequest, arch: str, node: str) -> None:
     artifact_sha256 = sha256_file(request.artifact)
     install = install_package(request, env)
     exe, resources = discover_install(install, request.config, request.platform)
+    if request.platform == "darwin":
+        validate_macos_signature(resources.parent.parent, request.config["identity"]["appId"])
     stamp = validate_install(resources, request, arch)
     os_home = Path(env["HOME"])
     # NSIS must not have launched or initialized the profile during install.

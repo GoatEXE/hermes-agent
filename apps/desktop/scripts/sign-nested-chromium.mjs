@@ -18,6 +18,7 @@ const MACHO_MAGICS = new Set([
   0xfeedface, 0xcefaedfe, 0xfeedfacf, 0xcffaedfe, 0xcafebabe, 0xbebafeca
 ])
 
+/** @param {string} file */
 export function isMachO(file) {
   const buf = Buffer.alloc(4)
   let fd
@@ -32,6 +33,7 @@ export function isMachO(file) {
   return MACHO_MAGICS.has(buf.readUInt32BE(0))
 }
 
+/** @param {string} payload */
 export function chromiumRoots(payload) {
   const tools = path.join(payload, 'tools')
   if (!fs.existsSync(tools)) return []
@@ -41,8 +43,11 @@ export function chromiumRoots(payload) {
     .map(ent => path.join(tools, ent.name))
 }
 
+/** @param {string} root */
 export function listTopLevelApps(root) {
+  /** @type {string[]} */
   const apps = []
+  /** @param {string} dir */
   const walk = dir => {
     let entries
     try {
@@ -64,8 +69,11 @@ export function listTopLevelApps(root) {
   return apps
 }
 
+/** @param {string} root */
 export function listLooseMachO(root) {
+  /** @type {string[]} */
   const out = []
+  /** @param {string} dir */
   const walk = dir => {
     let entries
     try {
@@ -91,8 +99,10 @@ export function listLooseMachO(root) {
 
 // If Foo.framework/Foo is a regular file and Versions/*/Foo exists,
 // replace the top-level copy with a symlink. Same for Versions/Current.
+/** @param {string} root */
 export function repairFrameworkLinks(root) {
   let repaired = 0
+  /** @param {string} dir */
   const walk = dir => {
     let entries
     try {
@@ -114,6 +124,7 @@ export function repairFrameworkLinks(root) {
   return repaired
 }
 
+/** @param {string} frameworkDir */
 function repairOneFramework(frameworkDir) {
   let repaired = 0
   const versions = path.join(frameworkDir, 'Versions')
@@ -146,6 +157,7 @@ function repairOneFramework(frameworkDir) {
   return repaired
 }
 
+/** @param {string} identityList @param {string | null} [qualifier] */
 export function parseDeveloperId(identityList, qualifier = null) {
   const line = String(identityList || '')
     .split(/\r?\n/)
@@ -157,23 +169,39 @@ export function parseDeveloperId(identityList, qualifier = null) {
   return identity ? identity[1] : null
 }
 
+/** @param {typeof import('node:child_process').execFileSync} [exec] @param {string | null} [keychain] */
 export function findDeveloperId(exec = execFileSync, keychain = null) {
   const args = ['find-identity', '-v', '-p', 'codesigning']
   if (keychain) args.push(keychain)
   const out = exec('security', args, { encoding: 'utf8' })
-  const identity = parseDeveloperId(out, process.env.CSC_NAME?.trim())
+  const identity = parseDeveloperId(String(out), process.env.CSC_NAME?.trim())
   if (!identity && (keychain || process.env.CSC_NAME)) {
     throw new Error(`sign-nested-chromium: no matching Developer ID Application identity in ${keychain || 'the default keychain'}`)
   }
   return identity
 }
 
+/** @param {Pick<import('app-builder-lib').MacPackager, 'config' | 'codeSigningInfo'>} packager @param {typeof import('node:child_process').execFileSync} [exec] */
 export async function resolveSigningIdentity(packager, exec = execFileSync) {
+  const sign = packager?.config?.mac?.sign
+  if (sign === null || (typeof sign === 'object' && (sign?.identity === '-' || sign?.identity === null))) {
+    // Ad-hoc previews skip notarization-only Chromium/wheel signing, even with
+    // ambient credentials. The final signer owns the extracted child code.
+    return { identity: null, keychain: null }
+  }
   const info = await packager?.codeSigningInfo?.value
   const keychain = info?.keychainFile || process.env.CSC_KEYCHAIN || null
   return { identity: findDeveloperId(exec, keychain), keychain }
 }
 
+/**
+ * @param {typeof import('node:child_process').execFileSync} exec
+ * @param {string} identity
+ * @param {string} entitlements
+ * @param {string | null} keychain
+ * @param {string} target
+ * @param {boolean} deep
+ */
 function codesign(exec, identity, entitlements, keychain, target, deep) {
   const args = [
     '--force',
@@ -191,6 +219,10 @@ function codesign(exec, identity, entitlements, keychain, target, deep) {
   exec('codesign', args, { stdio: 'pipe' })
 }
 
+/**
+ * @param {string} payload
+ * @param {{ identity?: string | null, entitlements?: string, keychain?: string | null, exec?: typeof import('node:child_process').execFileSync }} [opts]
+ */
 export function signNestedChromium(payload, opts = {}) {
   const identity = opts.identity
   if (!identity) return { signed: 0, repaired: 0, identity: null }

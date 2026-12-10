@@ -1,5 +1,7 @@
 'use strict'
 
+const path = require('node:path')
+
 /** GitHub-only distribution policy shared by packaging and the baked runtime. */
 function validateDistribution(value) {
   const fields = ['schemaVersion', 'type', 'repository', 'channel', 'requireSignatures', 'identity', 'isolation']
@@ -59,14 +61,22 @@ function distributionBuilderConfig(official, raw, format, platform = process.pla
     // NSIS builds have no App Installer registration, aliases or Store metadata.
     beforeBuild: async () => false,
     win,
+    ...(!config.requireSignatures && platform === 'darwin' ? {
+      // This module also ships in the runtime; resolve build-only helpers here.
+      afterPack: require(path.join(__dirname, 'scripts/mac-sign.mjs')).createAdHocMacAfterPack(
+        typeof official.afterPack === 'function' ? official.afterPack
+        : require(path.resolve(__dirname, official.afterPack)).default, official.mac.sign),
+      afterSign: undefined,
+      artifactBuildCompleted: undefined,
+    } : {}),
     linux: { ...official.linux, publish: null },
     nsis: { oneClick: false, perMachine: false, allowToChangeInstallationDirectory: true,
       differentialPackage: true, deleteAppDataOnUninstall: false },
     mac: { ...official.mac, publish, extendInfo: { ...official.mac.extendInfo,
       CFBundleDisplayName: identity.displayName, CFBundleName: identity.displayName,
       CFBundleExecutable: identity.displayName },
-      ...(!config.requireSignatures ? { sign: null } : {}) },
-    dmg: { ...official.dmg, title: `${identity.displayName} Installer`, writeUpdateInfo: true },
+      ...(!config.requireSignatures ? { sign: { identity: '-' } } : {}) },
+    dmg: { ...official.dmg, ...(!config.requireSignatures ? { sign: false } : {}), title: `${identity.displayName} Installer`, writeUpdateInfo: true },
   }
 }
 

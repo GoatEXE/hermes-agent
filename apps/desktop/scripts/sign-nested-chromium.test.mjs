@@ -158,6 +158,19 @@ test('nested Chromium uses the same keychain certificate selector as the install
   }
 })
 
+test('explicit ad-hoc policy never initializes or searches a Developer ID keychain', async () => {
+  const packager = {
+    config: { mac: { sign: { identity: '-' } } },
+    codeSigningInfo: { get value() { assert.fail('ad-hoc signing must not initialize the builder keychain') } }
+  }
+  vi.stubEnv('CSC_NAME', 'A-Certificate')
+  vi.stubEnv('CSC_KEYCHAIN', '/must-not-read.keychain')
+  try {
+    assert.deepEqual(await resolveSigningIdentity(packager, () => assert.fail('no certificate search permitted')),
+      { identity: null, keychain: null })
+  } finally { vi.unstubAllEnvs() }
+})
+
 test('identity preparation failures abort instead of selecting another keychain or skipping signing', async () => {
   vi.stubEnv('CSC_NAME', 'Signing Fixture')
   try {

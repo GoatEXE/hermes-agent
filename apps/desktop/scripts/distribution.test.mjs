@@ -37,7 +37,7 @@ describe('admitted GitHub distribution packaging', () => {
     expect(result.win.extraResources).toEqual([])
     expect(result.win.sign).toBe(false)
     expect(result.win.verifyUpdateCodeSignature).toBe(false)
-    expect(result.mac.sign).toBeNull()
+    expect(result.mac.sign).toEqual({ identity: '-' })
     expect(result.forceCodeSigning).toBe(false)
   })
   it('passes the installed builder schema and requests all required differential artifacts', async () => {
@@ -59,6 +59,10 @@ describe('admitted GitHub distribution packaging', () => {
     expect(built.win.sign.sign).toBe('./scripts/sign-distribution.mjs')
     expect(built.win.verifyUpdateCodeSignature).toBe(true)
     expect(built.forceCodeSigning).toBe(true)
+    expect(built.mac.sign).toBe(official.mac.sign)
+    expect(built.afterPack).toBe(official.afterPack)
+    expect(built.afterSign).toBe(official.afterSign)
+    expect(built.artifactBuildCompleted).toBe(official.artifactBuildCompleted)
   })
   it('bakes distinct portable/manual and installed/signed update owners', () => {
     const payload = { runtime: { commands: { hermes: 'bin/example-preview' } } }

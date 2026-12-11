@@ -484,6 +484,14 @@ method("vault.list", params=ProfileParams, result=VaultListResult,
        doc="Metadata-only listing across the local vault and every unlocked password manager.")
 
 
+class BitwardenInstallResult(Result):
+    installed: bool
+
+
+method("vault.bitwarden.install", params=ProfileParams, result=BitwardenInstallResult,
+       doc="Explicitly install the pinned Password Manager CLI only; does not enable, authenticate, unlock, or grant access.")
+
+
 class BitwardenProjectItem(Result):
     """Explicitly projected metadata; never a raw CLI item."""
 

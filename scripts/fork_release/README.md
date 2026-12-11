@@ -63,7 +63,14 @@ the moving `macos-latest` pool, and refuse a runner that does not report ARM64.
 It requires fresh fork profile paths, validates installed stamps and bundled
 runtime provenance, launches the real installed Electron application, checks
 local backend ownership, and calls the Bitwarden metadata RPC without vault
-credentials. Only successful live checks produce a hash-bound receipt. Windows
+credentials. The installed `vault.sources` response must also report Bitwarden
+available without a manually configured binary path or a system `bw` install;
+an empty cached item list alone does not prove dependency readiness. The pinned
+Password Manager CLI is supplied by PM in the bundled payload, distinct from the
+optional `bws` Secrets Manager integration. Its installed pin and `--version` are
+checked after packaging using a private CLI appdata directory, never a real account.
+Only successful live checks produce
+a hash-bound receipt. Windows
 uses real known-folder paths; environment overrides are not treated as proof
 that its native OS home moved.
 

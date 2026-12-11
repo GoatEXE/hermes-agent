@@ -774,6 +774,11 @@ export interface Translations extends NoticeTranslations {
         lockedDesc: string
         unlockedDesc: string
         statusLocked: string
+        installBitwarden: string
+        installing: string
+        retryInstall: string
+        installFailed: string
+        bitwardenNotInstalled: string
         statusNotDetected: string
         statusOff: string
         statusUnlocked: string

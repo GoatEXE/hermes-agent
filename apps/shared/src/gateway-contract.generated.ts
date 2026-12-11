@@ -2413,6 +2413,9 @@ export interface VaultItem {
   allowed_origins?: string[] | null
   backend: string
 }
+export interface BitwardenInstallResult {
+  installed: boolean
+}
 export interface BitwardenSyncParams {
   profile?: string | null
   selection?: BitwardenSelection | null
@@ -7007,6 +7010,8 @@ export interface RpcMethods {
   'usage.bars': { params: ProfileParams; result: UsageModel }
   /** Add a login / payment / address item to the local vault. */
   'vault.add': { params: VaultAddParams; result: VaultAddResult }
+  /** Explicitly install the pinned Password Manager CLI only; does not enable, authenticate, unlock, or grant access. */
+  'vault.bitwarden.install': { params: ProfileParams; result: BitwardenInstallResult }
   /** Read cached projected Bitwarden metadata without invoking the CLI; identity is a fingerprint or null. */
   'vault.bitwarden.items': { params: ProfileParams; result: BitwardenItemsResult }
   /** Explicitly sync Bitwarden Password Manager metadata for staged project grants; never returns secrets. */
@@ -7302,6 +7307,7 @@ export const RPC_METHODS = [
   'toolsets.list',
   'usage.bars',
   'vault.add',
+  'vault.bitwarden.install',
   'vault.bitwarden.items',
   'vault.bitwarden.sync',
   'vault.list',

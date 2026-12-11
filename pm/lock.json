@@ -1,5 +1,60 @@
 {
   "packages": {
+    "bw": {
+      "artifacts": {
+        "darwin-arm64": [
+          {
+            "sha256": "a004279bf2a36dc8dc5fa45407a42dd2743778898907c49a06e29606098f1978",
+            "url": "https://github.com/bitwarden/clients/releases/download/cli-v2026.11.1/bw-oss-macos-arm64-2026.11.1.zip"
+          },
+          {
+            "sha256": "b98fbb37db5b23bc5cfdcd16793206a5a7120a7b01f75374e5e0888376e4691c",
+            "url": "https://raw.githubusercontent.com/bitwarden/clients/44e7e9727ca78de9ca3e9a7ecea1f187165c8ce1/LICENSE_GPL.txt"
+          }
+        ],
+        "darwin-x64": [
+          {
+            "sha256": "4d56ee298ca49be6563afa49036ebb757173a54a5fb6fc706f331ed11302239b",
+            "url": "https://github.com/bitwarden/clients/releases/download/cli-v2026.11.1/bw-oss-macos-2026.11.1.zip"
+          },
+          {
+            "sha256": "b98fbb37db5b23bc5cfdcd16793206a5a7120a7b01f75374e5e0888376e4691c",
+            "url": "https://raw.githubusercontent.com/bitwarden/clients/44e7e9727ca78de9ca3e9a7ecea1f187165c8ce1/LICENSE_GPL.txt"
+          }
+        ],
+        "linux-arm64": [
+          {
+            "sha256": "02682ca2198ebe10072e33e27964bf33a964c53910657a568ebcf419c3800f3f",
+            "url": "https://github.com/bitwarden/clients/releases/download/cli-v2026.11.1/bw-oss-linux-arm64-2026.11.1.zip"
+          },
+          {
+            "sha256": "b98fbb37db5b23bc5cfdcd16793206a5a7120a7b01f75374e5e0888376e4691c",
+            "url": "https://raw.githubusercontent.com/bitwarden/clients/44e7e9727ca78de9ca3e9a7ecea1f187165c8ce1/LICENSE_GPL.txt"
+          }
+        ],
+        "linux-x64": [
+          {
+            "sha256": "242d77fa741230cbc2f4972eecfc709c73e431cb46adfbd6dade1f367e5a5262",
+            "url": "https://github.com/bitwarden/clients/releases/download/cli-v2026.11.1/bw-oss-linux-2026.11.1.zip"
+          },
+          {
+            "sha256": "b98fbb37db5b23bc5cfdcd16793206a5a7120a7b01f75374e5e0888376e4691c",
+            "url": "https://raw.githubusercontent.com/bitwarden/clients/44e7e9727ca78de9ca3e9a7ecea1f187165c8ce1/LICENSE_GPL.txt"
+          }
+        ],
+        "win32-x64": [
+          {
+            "sha256": "1d04494a8c87c3b33fa1e41f8efd5a0f1e71dbb588abe1fdaee29beed88f7976",
+            "url": "https://github.com/bitwarden/clients/releases/download/cli-v2026.11.1/bw-oss-windows-2026.11.1.zip"
+          },
+          {
+            "sha256": "b98fbb37db5b23bc5cfdcd16793206a5a7120a7b01f75374e5e0888376e4691c",
+            "url": "https://raw.githubusercontent.com/bitwarden/clients/44e7e9727ca78de9ca3e9a7ecea1f187165c8ce1/LICENSE_GPL.txt"
+          }
+        ]
+      },
+      "version": "2026.11.1"
+    },
     "bws": {
       "artifacts": {
         "darwin-arm64": {

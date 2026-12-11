@@ -950,6 +950,13 @@ export const deOverrides = {
         unlockedDesc:
           'Für diese Session entsperrt. Sperrt automatisch nach 30 Minuten Inaktivität oder wenn Hermes geschlossen wird.',
         statusLocked: 'Gesperrt',
+        installBitwarden: 'Bitwarden CLI installieren',
+        installing: 'Wird installiert…',
+        retryInstall: 'Installation wiederholen',
+        installFailed:
+          'Installation fehlgeschlagen. Erneut versuchen oder die Einstellung vault.bitwarden.binary_path prüfen.',
+        bitwardenNotInstalled:
+          'Bitwarden CLI auf diesem Gateway installieren. Dies meldet Sie nicht an, entsperrt nichts und gewährt keinen Zugriff.',
         statusNotDetected: 'Nicht erkannt',
         statusOff: 'Aus',
         statusUnlocked: 'Entsperrt',
@@ -2925,15 +2932,17 @@ export const deOverrides = {
       sectionTitle: 'Zum Installieren verfügbar',
       badges: { official: 'Offiziell', verified: 'Geprüft' },
       notInstalled: 'Nicht installiert',
-      intro: (name: string) => `${name} ist ein Plugin aus dem Hermes-Katalog. Die Installation aktiviert es, danach kannst du hier die Zugangsdaten eingeben.`,
+      intro: (name: string) =>
+        `${name} ist ein Plugin aus dem Hermes-Katalog. Die Installation aktiviert es, danach kannst du hier die Zugangsdaten eingeben.`,
       disclosure: 'Offenlegung:',
       install: 'Installieren',
       installing: 'Wird installiert…',
       installed: (name: string) => `${name} installiert`,
       installedDetail: 'Gib die Zugangsdaten ein, um es zu verbinden.',
       installFailed: (name: string) => `${name} konnte nicht installiert werden`,
-      lazyOff: 'Automatische Plugin-Installationen sind aus (security.allow_lazy_installs), daher installiert Hermes es nicht von hier.',
-      runCommand: 'Im Terminal installieren:',
+      lazyOff:
+        'Automatische Plugin-Installationen sind aus (security.allow_lazy_installs), daher installiert Hermes es nicht von hier.',
+      runCommand: 'Im Terminal installieren:'
     },
     search: 'Messaging durchsuchen...',
     statusFilter: {

@@ -1,3 +1,4 @@
+import type { RpcMethods } from '@hermes/shared'
 import { useStore } from '@nanostores/react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { Fragment, useCallback, useEffect, useMemo, useRef, useState } from 'react'
@@ -152,6 +153,51 @@ function buildSecret(form: VaultForm): Record<string, string> {
   return secret
 }
 
+interface VaultSourcesHeadingProps {
+  standalone: boolean
+}
+
+function VaultSourcesHeading({ standalone }: VaultSourcesHeadingProps) {
+  const { t } = useI18n()
+  const copy = t.settings.vault.sources
+
+  return (
+    <>
+      <div className={standalone ? undefined : 'mt-6'}>
+        <SectionHeading icon={KeyRound} page title={copy.title} />
+      </div>
+      <p className="mb-2 text-[length:var(--conversation-caption-font-size)] leading-(--conversation-caption-line-height) text-(--ui-text-tertiary)">
+        {copy.blurb}
+      </p>
+    </>
+  )
+}
+
+interface VaultSourceDescriptionProps {
+  source: VaultSource
+  installFailed: boolean
+}
+
+function VaultSourceDescription({ source, installFailed }: VaultSourceDescriptionProps) {
+  const { t } = useI18n()
+  const copy = t.settings.vault.sources
+
+  if (source.installed) {
+    return source.enabled ? (source.unlocked ? copy.unlockedDesc : copy.lockedDesc) : copy.disabledDesc
+  }
+
+  return (
+    <>
+      {source.name === 'bitwarden' ? copy.bitwardenNotInstalled : copy.notInstalled(source.display_name)}
+      {source.name === 'bitwarden' && installFailed && (
+        <span className="block text-destructive" role="alert">
+          {copy.installFailed}
+        </span>
+      )}
+    </>
+  )
+}
+
 interface VaultSettingsProps {
   subpage?: string
 }
@@ -173,8 +219,8 @@ export function VaultSettings({ subpage }: VaultSettingsProps = {}) {
   const owner = vaultOwnerKey(connectionId, scopeProfile)
 
   const requestGateway = useCallback(
-    <T,>(method: string, params: Record<string, unknown> = {}) =>
-      requestGatewayForAgent<T>(connectionId, scopeProfile, method, params, undefined, undefined, {
+    <T,>(method: string, params: Record<string, unknown> = {}, timeoutMs?: number) =>
+      requestGatewayForAgent<T>(connectionId, scopeProfile, method, params, timeoutMs, undefined, {
         spawnPriority: 'foreground'
       }),
     [connectionId, scopeProfile]
@@ -216,6 +262,22 @@ export function VaultSettings({ subpage }: VaultSettingsProps = {}) {
     void queryClient.invalidateQueries({ queryKey: VAULT_QUERY_KEY })
     void queryClient.invalidateQueries({ queryKey: VAULT_SOURCES_QUERY_KEY })
   }, [queryClient])
+
+  const installBitwarden = useMutation({
+    mutationFn: async () => {
+      const result = await requestGateway<RpcMethods['vault.bitwarden.install']['result']>(
+        'vault.bitwarden.install',
+        {},
+        300_000
+      )
+
+      if (!result.installed) {
+        throw new Error(v.sources.installFailed)
+      }
+
+      await queryClient.invalidateQueries({ queryKey: VAULT_SOURCES_QUERY_KEY })
+    }
+  })
 
   const setSourceEnabled = useMutation({
     mutationFn: ({ name, enabled }: { name: VaultSourceName; enabled: boolean }) =>
@@ -469,17 +531,27 @@ export function VaultSettings({ subpage }: VaultSettingsProps = {}) {
 
       {(subpage === undefined || subpage === 'sources') && (
         <>
-          <div className={subpage === undefined ? 'mt-6' : undefined}>
-            <SectionHeading icon={KeyRound} page title={v.sources.title} />
-          </div>
-          <p className="mb-2 text-[length:var(--conversation-caption-font-size)] leading-(--conversation-caption-line-height) text-(--ui-text-tertiary)">
-            {v.sources.blurb}
-          </p>
+          <VaultSourcesHeading standalone={subpage !== undefined} />
           {externalSources.map(source => (
             <Fragment key={source.name}>
               <ListRow
                 action={
                   <span className="flex items-center justify-end gap-2">
+                    {source.name === 'bitwarden' && !source.installed && (
+                      <Button
+                        disabled={installBitwarden.isPending || gatewayState !== 'open'}
+                        onClick={() => installBitwarden.mutate()}
+                        size="sm"
+                        type="button"
+                        variant="outline"
+                      >
+                        {installBitwarden.isPending
+                          ? v.sources.installing
+                          : installBitwarden.isError
+                            ? v.sources.retryInstall
+                            : v.sources.installBitwarden}
+                      </Button>
+                    )}
                     {source.enabled &&
                       (source.unlocked ? (
                         <Button
@@ -518,15 +590,7 @@ export function VaultSettings({ subpage }: VaultSettingsProps = {}) {
                     )}
                   </span>
                 }
-                description={
-                  !source.installed
-                    ? v.sources.notInstalled(source.display_name)
-                    : source.enabled
-                      ? source.unlocked
-                        ? v.sources.unlockedDesc
-                        : v.sources.lockedDesc
-                      : v.sources.disabledDesc
-                }
+                description={<VaultSourceDescription installFailed={installBitwarden.isError} source={source} />}
                 title={
                   <span className="flex items-center gap-2">
                     <span>{source.display_name}</span>

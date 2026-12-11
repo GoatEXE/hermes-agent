@@ -257,12 +257,20 @@ Docker additionally sets the internal lazy-install disable flag in the image.
 PM is a dependency manager, not a sandbox for plugin code. Installing a plugin
 requires trust in that plugin and its dependencies.
 
-## Optional security tools
+## Security tools {#optional-security-tools}
 
-PM owns the pinned `bws` and `iron-proxy` packages in
+PM owns the pinned `bw`, `bws` and `iron-proxy` packages in
 `pm/security_packages.py`. Their versions, artifact URLs, and SHA-256 hashes
 come from `pm/lock.json`. Downloads and publication use the shared tool store,
 not private installers under `$HERMES_HOME/bin`.
+
+`bw` is the Bitwarden **Password Manager** CLI. It is a required setup tool on
+supported desktop targets and is included in bundled payloads, so Passwords &
+Logins can detect it without shell PATH edits or per-user binary configuration.
+The managed Password Manager package uses Bitwarden's GPL OSS edition and carries
+its license and an immutable corresponding-source download pointer. The separate
+Secrets Manager CLI (`bws`) and `iron-proxy` remain optional. Tool
+availability does not sign into a password-manager account or unlock its vault.
 
 For iron-proxy, PM also acquires pinned signature files and checks that the
 release checksums cover the pinned archive. Package staging calls the

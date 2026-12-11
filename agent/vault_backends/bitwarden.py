@@ -13,7 +13,6 @@ import hashlib
 import json
 import logging
 import os
-import shutil
 import subprocess
 from pathlib import Path
 from typing import Dict, List, Optional
@@ -21,6 +20,7 @@ from typing import Dict, List, Optional
 from agent.secret_sources.base import run_cli, scrub_ansi
 from agent.vault_backends import unlock as _unlock
 from agent.vault_backends.base import LoginBackend, UnlockRequired, run_with_secret_env
+from agent.vault_backends.bitwarden_cli import find_bw
 from agent.vault_store import VaultItemMeta, normalize_origin
 
 logger = logging.getLogger(__name__)
@@ -44,10 +44,10 @@ class BitwardenLoginBackend(LoginBackend):
         if (refused := run_elsewhere_refusal()) is not None:  # that backend writes the binary_path named here
             raise RuntimeError(refused)
         explicit = str(self.cfg.get("binary_path") or "")
-        found = explicit or shutil.which("bw")
-        if not found:
+        found = find_bw(explicit)
+        if found is None:
             raise RuntimeError("Bitwarden CLI (bw) not found — install it or set vault.bitwarden.binary_path")
-        return Path(found)
+        return found
 
     def _env(self, session_token: Optional[str]) -> dict[str, str]:
         env = {k: os.environ[k] for k in _ENV_KEEP if k in os.environ}

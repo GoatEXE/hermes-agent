@@ -621,6 +621,11 @@ export const zhOverrides = {
         lockedDesc: '已检测到。智能体需要登录信息时会请你解锁，也可立即解锁。',
         unlockedDesc: '本会话已解锁。闲置 30 分钟或关闭 Hermes 后会自动锁定。',
         statusLocked: '已锁定',
+        installBitwarden: '安装 Bitwarden CLI',
+        installing: '正在安装…',
+        retryInstall: '重试安装',
+        installFailed: '安装失败。请重试或检查 vault.bitwarden.binary_path 配置。',
+        bitwardenNotInstalled: '在此网关上安装 Bitwarden CLI。安装不会登录、解锁或授予访问权限。',
         statusNotDetected: '未检测到',
         statusOff: '已关闭',
         statusUnlocked: '已解锁',
@@ -2468,7 +2473,7 @@ export const zhOverrides = {
       installedDetail: '填写凭据以完成连接。',
       installFailed: (name: string) => `无法安装 ${name}`,
       lazyOff: '插件自动安装已关闭（security.allow_lazy_installs），因此 Hermes 不会在此安装。',
-      runCommand: '在终端中安装：',
+      runCommand: '在终端中安装：'
     },
     search: '搜索消息平台…',
     statusFilter: {

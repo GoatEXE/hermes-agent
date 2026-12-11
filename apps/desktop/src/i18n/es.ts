@@ -953,6 +953,12 @@ export const esOverrides = {
         unlockedDesc:
           'Desbloqueado para esta sesión. Se bloquea automáticamente tras 30 minutos de inactividad o al cerrar Hermes.',
         statusLocked: 'Bloqueado',
+        installBitwarden: 'Instalar Bitwarden CLI',
+        installing: 'Instalando…',
+        retryInstall: 'Reintentar instalación',
+        installFailed: 'Error de instalación. Reintenta o revisa la configuración vault.bitwarden.binary_path.',
+        bitwardenNotInstalled:
+          'Instala Bitwarden CLI en esta puerta de enlace. No inicia sesión, desbloquea ni concede acceso.',
         statusNotDetected: 'No detectado',
         statusOff: 'Desactivado',
         statusUnlocked: 'Desbloqueado',
@@ -2917,15 +2923,17 @@ export const esOverrides = {
       sectionTitle: 'Disponibles para instalar',
       badges: { official: 'Oficial', verified: 'Verificado' },
       notInstalled: 'No instalado',
-      intro: (name: string) => `${name} es un plugin del catálogo de Hermes. Al instalarlo se activa y luego puedes introducir sus credenciales aquí.`,
+      intro: (name: string) =>
+        `${name} es un plugin del catálogo de Hermes. Al instalarlo se activa y luego puedes introducir sus credenciales aquí.`,
       disclosure: 'Aviso:',
       install: 'Instalar',
       installing: 'Instalando…',
       installed: (name: string) => `${name} instalado`,
       installedDetail: 'Introduce sus credenciales para conectarlo.',
       installFailed: (name: string) => `No se pudo instalar ${name}`,
-      lazyOff: 'Las instalaciones automáticas de plugins están desactivadas (security.allow_lazy_installs), así que Hermes no lo instala desde aquí.',
-      runCommand: 'Instálalo desde una terminal:',
+      lazyOff:
+        'Las instalaciones automáticas de plugins están desactivadas (security.allow_lazy_installs), así que Hermes no lo instala desde aquí.',
+      runCommand: 'Instálalo desde una terminal:'
     },
     search: 'Buscar mensajería...',
     statusFilter: {

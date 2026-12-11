@@ -13,6 +13,40 @@ host-execution opt-in are also required. No new stock model tool is registered.
 Browser login listing, origin checks, fills, and approvals are unchanged; these grants
 neither restrict nor authorize browser filling.
 
+## Dependency provisioning and detection
+
+Supported bundled desktop installations include the pinned Bitwarden Password Manager
+CLI (`bw`) through Hermes's package manager. Source setup provisions it as a required
+tool on supported targets. Users do not need to install it separately, change their
+shell PATH, or set `vault.bitwarden.binary_path` for the standard installation.
+When the tool is missing, the existing password-manager row offers **Install
+Bitwarden CLI**. This explicit action uses the same pinned, hash-verified PM
+package and refreshes detection; it does not run a shell installer, accept a
+download URL, or modify the user's configured binary override.
+The managed package uses the GPL OSS edition, with its license and corresponding
+source pointer included. Its normal vault commands support this integration;
+commercial-only device-approval commands are not part of the Hermes flow.
+
+Detection and execution use the same resolver: an explicit `binary_path` override
+is authoritative, existing PATH installations remain usable, and Hermes's selected
+managed tool is discovered without a PATH requirement. A broken explicit override
+is not silently replaced with another executable. Status checks only inspect
+availability; they do not download tools, sign in, unlock a vault, or list items.
+
+Provisioning the executable does not authenticate an account or grant access to
+items. Account sign-in, unlock and project grants remain explicit user actions.
+The `bws` Secrets Manager executable is not a substitute for `bw`. Unsupported
+upstream architectures/libc variants remain declared PM gaps rather than claiming
+that a different platform binary was tested natively.
+
+Fresh installed-application acceptance must call `vault.sources` and require
+Bitwarden to be detected without configuration in addition to checking an empty
+`vault.bitwarden.items` snapshot. The cached metadata RPC alone does not prove
+that the CLI dependency exists.
+Acceptance also checks the bundled PM pin and runs that exact packaged executable's
+`--version` in a separate private appdata directory. This catches a missing or
+post-packaging-damaged executable without reading an account or invoking vault commands.
+
 ## Interactive gateway contract
 
 These are interactive Settings RPCs in the existing legacy handler catalog. On the

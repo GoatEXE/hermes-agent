@@ -108,15 +108,17 @@ def external_backend_classes():
 
 def is_installed(name: str) -> bool:
     """Is the manager CLI reachable — honouring a configured ``binary_path`` over PATH."""
-    import shutil
     section = _cfg().get(name) or {}
     explicit = str(section.get("binary_path") or "") if isinstance(section, dict) else ""
+    if name == "bitwarden":
+        from agent.vault_backends.bitwarden_cli import find_bw
+        return find_bw(explicit) is not None
     if explicit:
         return Path(explicit).is_file()
     if name == "onepassword":
         from agent.secret_sources.onepassword import find_op
         return find_op() is not None
-    return shutil.which("bw") is not None
+    return False
 
 
 def is_enabled(name: str) -> bool:

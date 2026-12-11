@@ -151,6 +151,23 @@ def _own_profile_read(server: Any, req: dict, home: str) -> dict:
     return {"jsonrpc": "2.0", "id": req.get("id"), "result": {"sessions": rows}}
 
 
+@contextlib.contextmanager
+def _legacy_profile_runtime_scope(server: Any, req: dict, profile_home: str | None):
+    """CLI provisioning binds a credential-free profile before dispatch can copy its context.
+
+    Skipping external hydration alone still reads .env; an explicit empty mapping and deferred
+    terminal policy avoid both. All other methods retain the ordinary full runtime scope.
+    """
+    if req.get("method") == "vault.bitwarden.install":
+        from agent.runtime_scope import bind_state, scope_for_profile
+        home = profile_home or server._launch_home()
+        scope = bind_state(scope_for_profile(home), secrets={}, hydrate_secrets=False, defer_terminal=True)
+    else:
+        scope = server._session_profile_runtime_scope({"profile_home": profile_home})
+    with scope:
+        yield
+
+
 def dispatch_legacy(server: Any, req: dict, transport: Any, actor: Any) -> dict | None:
     """Run ``server.dispatch`` with the ticket's profile home bound (call from a worker thread;
     the pool path copies this context, so long handlers see it too)."""
@@ -171,7 +188,7 @@ def dispatch_legacy(server: Any, req: dict, transport: Any, actor: Any) -> dict 
         # "" = an explicit ``profile`` naming the launch home: the socket runs in the ticket's
         # scope (``chat_ws.gateway_ws``), so bind the launch scope (``None`` selects it, process env
         # credentials included) or a handler that ignores ``profile`` would use the secondary's.
-        scope = server._session_profile_runtime_scope({"profile_home": target or None})
+        scope = _legacy_profile_runtime_scope(server, req, target or None)
     elif (req.get("method") not in _SESSION_FALLBACK_ALLOWED
           and (explicit := _explicit_profile_request(server, req)) is not None):
         # A launch-profile socket runs in the launch scope (``chat_ws.gateway_ws``), so a verb that
@@ -181,7 +198,7 @@ def dispatch_legacy(server: Any, req: dict, transport: Any, actor: Any) -> dict 
         if target is None:
             return req
         if target:
-            scope = server._session_profile_runtime_scope({"profile_home": target})
+            scope = _legacy_profile_runtime_scope(server, req, target)
     token = _connection_profile_home.set(home)
     try:
         with scope:

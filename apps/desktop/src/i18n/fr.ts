@@ -952,6 +952,12 @@ export const frOverrides = {
         unlockedDesc:
           "Déverrouillé pour cette session. Se verrouille automatiquement après 30 minutes d'inactivité ou lorsque Hermes se ferme.",
         statusLocked: 'Verrouillé',
+        installBitwarden: 'Installer Bitwarden CLI',
+        installing: 'Installation…',
+        retryInstall: 'Réessayer l’installation',
+        installFailed: 'Échec de l’installation. Réessayez ou vérifiez le paramètre vault.bitwarden.binary_path.',
+        bitwardenNotInstalled:
+          'Installez Bitwarden CLI sur cette passerelle. Cela ne connecte aucun compte, ne déverrouille rien et n’accorde aucun accès.',
         statusNotDetected: 'Non détecté',
         statusOff: 'Désactivé',
         statusUnlocked: 'Déverrouillé',
@@ -2934,15 +2940,17 @@ export const frOverrides = {
       sectionTitle: 'Disponibles à installer',
       badges: { official: 'Officiel', verified: 'Vérifié' },
       notInstalled: 'Non installé',
-      intro: (name: string) => `${name} est un plugin du catalogue Hermes. L'installation l'active, puis vous pouvez saisir ses identifiants ici.`,
+      intro: (name: string) =>
+        `${name} est un plugin du catalogue Hermes. L'installation l'active, puis vous pouvez saisir ses identifiants ici.`,
       disclosure: 'Divulgation :',
       install: 'Installer',
       installing: 'Installation…',
       installed: (name: string) => `${name} installé`,
       installedDetail: 'Saisissez ses identifiants pour le connecter.',
       installFailed: (name: string) => `Impossible d'installer ${name}`,
-      lazyOff: 'Les installations automatiques de plugins sont désactivées (security.allow_lazy_installs) : Hermes ne l\'installe donc pas d\'ici.',
-      runCommand: 'L\'installer depuis un terminal :',
+      lazyOff:
+        "Les installations automatiques de plugins sont désactivées (security.allow_lazy_installs) : Hermes ne l'installe donc pas d'ici.",
+      runCommand: "L'installer depuis un terminal :"
     },
     search: 'Rechercher dans la messagerie...',
     statusFilter: {

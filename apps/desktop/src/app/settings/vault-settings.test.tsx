@@ -18,7 +18,7 @@ vi.mock('@/store/gateway', async importActual => ({
     requestGatewayForAgent(...args)
 
     if (
-      args[2].startsWith('vault.bitwarden.') ||
+      (args[2].startsWith('vault.bitwarden.') && args[2] !== 'vault.bitwarden.install') ||
       args[2].startsWith('vault.project_access.') ||
       args[2] === 'projects.list'
     ) {
@@ -69,6 +69,104 @@ afterEach(() => {
 })
 
 describe('VaultSettings', () => {
+  it('installs missing Bitwarden on the owning connection and refreshes real detection without enabling it', async () => {
+    let installed = false
+    let finish!: (value: { installed: boolean }) => void
+
+    const pending = new Promise<{ installed: boolean }>(resolve => {
+      finish = resolve
+    })
+
+    requestGateway.mockImplementation(async (method: string) => {
+      if (method === 'vault.sources') {
+        return {
+          sources: ['bitwarden', 'onepassword'].map(name => ({
+            name,
+            display_name: name === 'bitwarden' ? 'Bitwarden' : '1Password',
+            enabled: false,
+            needs_unlock: true,
+            unlocked: false,
+            installed: name === 'bitwarden' && installed
+          }))
+        }
+      }
+
+      if (method === 'vault.bitwarden.install') {
+        return pending
+      }
+
+      return { items: [] }
+    })
+    $connection.set({ connectionId: 'remote-machine', mode: 'remote' } as never)
+    renderVault()
+    fireEvent.click(await screen.findByRole('button', { name: 'Install Bitwarden CLI' }))
+    const installing = await screen.findByRole('button', { name: 'Installing…' })
+    expect((installing as HTMLButtonElement).disabled).toBe(true)
+    expect(requestGatewayForAgent).toHaveBeenCalledWith(
+      'remote-machine',
+      expect.any(String),
+      'vault.bitwarden.install',
+      {},
+      300_000,
+      undefined,
+      { spawnPriority: 'foreground' }
+    )
+    await act(async () => {
+      installed = true
+      finish({ installed: true })
+    })
+    await waitFor(() => expect(screen.getByRole('switch', { name: 'Bitwarden' })).toBeTruthy())
+    expect(screen.getByRole('switch', { name: 'Bitwarden' }).getAttribute('aria-checked')).toBe('false')
+    expect(screen.queryByRole('button', { name: 'Install Bitwarden CLI' })).toBeNull()
+    expect(screen.queryByRole('button', { name: 'Unlock' })).toBeNull()
+    expect(requestGateway.mock.calls.filter(([method]) => method === 'vault.sources')).toHaveLength(2)
+    expect(
+      requestGateway.mock.calls.some(([method]) =>
+        ['vault.source.set', 'vault.unlock', 'vault.project_access.set'].includes(method)
+      )
+    ).toBe(false)
+    expect(screen.getByText('1Password')).toBeTruthy()
+    expect(screen.getByRole('button', { name: 'Add' })).toBeTruthy()
+  })
+
+  it('keeps installation errors fixed and offers an explicit retry', async () => {
+    let attempts = 0
+    requestGateway.mockImplementation(async (method: string) => {
+      if (method === 'vault.sources') {
+        return {
+          sources: [
+            {
+              name: 'bitwarden',
+              display_name: 'Bitwarden',
+              enabled: false,
+              installed: false,
+              unlocked: false,
+              needs_unlock: true
+            }
+          ]
+        }
+      }
+
+      if (method === 'vault.bitwarden.install') {
+        attempts += 1
+        throw new Error('raw subprocess output must not be displayed')
+      }
+
+      return { items: [] }
+    })
+    renderVault()
+    fireEvent.click(await screen.findByRole('button', { name: 'Install Bitwarden CLI' }))
+    expect(await screen.findByRole('alert')).toHaveProperty(
+      'textContent',
+      'Installation failed. Retry, or check the configured vault.bitwarden.binary_path override.'
+    )
+    expect(screen.queryByText('raw subprocess output must not be displayed')).toBeNull()
+    expect(attempts).toBe(1)
+    fireEvent.click(screen.getByRole('button', { name: 'Retry installation' }))
+    await waitFor(() => expect(attempts).toBe(2))
+    await screen.findByRole('button', { name: 'Retry installation' })
+  })
+
   // Two connections both serving `default` (this device + a remote gateway): a bare profile
   // name would resolve onto the PRIMARY socket and the panel would show the other machine's
   // vault (#94811). The RPC must name the connection the panel claims to show.

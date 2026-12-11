@@ -930,6 +930,12 @@ export const en: Translations = {
         lockedDesc: 'Detected. The agent will ask you to unlock it when it needs a login, or unlock now.',
         unlockedDesc: 'Unlocked for this session. Locks automatically after 30 minutes idle or when Hermes closes.',
         statusLocked: 'Locked',
+        installBitwarden: 'Install Bitwarden CLI',
+        installing: 'Installing…',
+        retryInstall: 'Retry installation',
+        installFailed: 'Installation failed. Retry, or check the configured vault.bitwarden.binary_path override.',
+        bitwardenNotInstalled:
+          'Install the Bitwarden CLI on this gateway. Installation does not sign in, unlock, or grant access.',
         statusNotDetected: 'Not detected',
         statusOff: 'Off',
         statusUnlocked: 'Unlocked',
@@ -2535,15 +2541,17 @@ export const en: Translations = {
       sectionTitle: 'Available to install',
       badges: { official: 'Official', verified: 'Verified' },
       notInstalled: 'Not installed',
-      intro: (name: string) => `${name} is a plugin from the Hermes catalog. Install turns it on, then you can enter its credentials here.`,
+      intro: (name: string) =>
+        `${name} is a plugin from the Hermes catalog. Install turns it on, then you can enter its credentials here.`,
       disclosure: 'Disclosure:',
       install: 'Install',
       installing: 'Installing…',
       installed: (name: string) => `${name} installed`,
       installedDetail: 'Enter its credentials to connect it.',
       installFailed: (name: string) => `Could not install ${name}`,
-      lazyOff: 'Automatic plugin installs are off (security.allow_lazy_installs), so Hermes does not install it from here.',
-      runCommand: 'Install it from a terminal:',
+      lazyOff:
+        'Automatic plugin installs are off (security.allow_lazy_installs), so Hermes does not install it from here.',
+      runCommand: 'Install it from a terminal:'
     },
     search: 'Search messaging...',
     statusFilter: {

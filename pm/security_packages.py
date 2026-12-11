@@ -1,4 +1,4 @@
-"""Optional security executables. Acquisition and publication belong to PM."""
+"""Security executables. Acquisition and publication belong to PM."""
 from __future__ import annotations
 
 import logging
@@ -15,7 +15,89 @@ from pm.lock import Lockfile
 from pm.package import InstallError
 from pm.packages import BinaryPackage, _RUST_TRIPLE, stage_python_vcruntime
 from pm.registry import register
-from pm.store import MUSL_TARGETS, flatten_single_dir
+from pm.store import MUSL_TARGETS, current_target, flatten_single_dir
+
+
+@register
+class Bw(BinaryPackage):
+    """Bitwarden Password Manager's GPL OSS CLI, separate from Secrets Manager bws."""
+
+    name = "bw"
+    # Updating the CLI also requires reviewing and pinning its corresponding source.
+    source_revisions = {"2026.11.1": "44e7e9727ca78de9ca3e9a7ecea1f187165c8ce1"}
+    # bw initializes its appdata even for --version: the generic probe must not
+    # inherit a user's vault/session. Cross-staging remains file evidence only.
+    probe_version = False
+    binary_rel = {"posix": "bw", "win32": "bw.exe"}
+    gaps = {
+        "win32-arm64": "upstream does not ship a native Windows ARM64 CLI",
+        "linux-arm64-bionic": "upstream does not ship an Android CLI",
+        **dict.fromkeys(MUSL_TARGETS, "upstream Linux CLI requires glibc, not musl"),
+    }
+
+    def unpack(self, archive: Path, staged: Path, target: str) -> None:
+        if archive.name == "LICENSE_GPL.txt":
+            staged.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(archive, staged / "COPYING")
+        else:
+            super().unpack(archive, staged, target)
+            flatten_single_dir(staged)
+
+    def stage(self, store, staged: Path, version: str, target: str) -> None:
+        super().stage(store, staged, version, target)
+        if not (staged / "COPYING").is_file():
+            raise InstallError(self.name, "pinned GPL license is missing")
+        revision = self.source_revisions[version]
+        (staged / "SOURCE.txt").write_text(
+            f"Bitwarden Password Manager CLI (OSS)\nVersion: {version}\n"
+            "License: GNU General Public License version 3 (GPL-3.0; see COPYING).\n"
+            "Official upstream OSS executable; Hermes packaging may re-sign code-signing metadata.\n"
+            "Source project: https://github.com/bitwarden/clients\n"
+            f"Corresponding source commit: {revision}\n"
+            "Corresponding source download (no charge):\n"
+            f"https://github.com/bitwarden/clients/archive/{revision}.tar.gz\n",
+            encoding="utf-8",
+        )
+        binary = self.binary(staged, target)
+        if binary is not None and binary.is_file():
+            binary.chmod(0o755)
+
+    def verify(self, entry: Path, target: str) -> str:
+        reason = super().verify(entry, target)
+        if reason:
+            return reason
+        for notice in ("COPYING", "SOURCE.txt"):
+            if not (entry / notice).is_file():
+                return f"{notice} is missing beside bw"
+        if target != current_target():
+            return ""
+        binary = self.binary(entry, target)
+        assert binary is not None  # super().verify checked binary_rel above.
+        with tempfile.TemporaryDirectory(prefix="hermes-bw-probe-") as home:
+            env = {key: value for key, value in os.environ.items()
+                   if key.upper() in {"PATH", "SYSTEMROOT", "WINDIR", "COMSPEC", "PATHEXT", "LANG", "LC_ALL"}}
+            env.update(dict.fromkeys(("HOME", "USERPROFILE", "APPDATA", "LOCALAPPDATA", "XDG_CONFIG_HOME",
+                                      "BITWARDENCLI_APPDATA_DIR", "TMPDIR", "TMP", "TEMP"), home))
+            try:
+                probe = subprocess.run([native(binary), "--version"],
+                                       env=env, cwd=home, stdin=subprocess.DEVNULL,
+                                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                                       timeout=60, check=False)
+            except (OSError, subprocess.TimeoutExpired) as exc:
+                return f"isolated bw --version probe failed: {type(exc).__name__}"
+            return "" if probe.returncode == 0 else f"isolated bw --version exited {probe.returncode}"
+
+    def fetch_url(self, version: str, target: str) -> str:
+        platform = {
+            "darwin-arm64": "macos-arm64", "darwin-x64": "macos",
+            "win32-x64": "windows", "linux-x64": "linux", "linux-arm64": "linux-arm64",
+        }[target]
+        return f"https://github.com/bitwarden/clients/releases/download/cli-v{version}/bw-oss-{platform}-{version}.zip"
+
+    def fetch_urls(self, version: str, target: str) -> list[str]:
+        revision = self.source_revisions[version]
+        return [self.fetch_url(version, target),
+                f"https://raw.githubusercontent.com/bitwarden/clients/{revision}/LICENSE_GPL.txt"]
 
 
 @register

@@ -471,6 +471,13 @@ export const jaOverrides = {
           '検出済み。エージェントがログイン情報を必要とするときにロック解除を求めます。今すぐ解除することもできます。',
         unlockedDesc: 'このセッションでロック解除済み。30分間操作がないか Hermes を閉じると自動的にロックされます。',
         statusLocked: 'ロック中',
+        installBitwarden: 'Bitwarden CLI をインストール',
+        installing: 'インストール中…',
+        retryInstall: 'インストールを再試行',
+        installFailed:
+          'インストールに失敗しました。再試行するか vault.bitwarden.binary_path の設定を確認してください。',
+        bitwardenNotInstalled:
+          'このゲートウェイに Bitwarden CLI をインストールします。サインイン、ロック解除、アクセス許可は行いません。',
         statusNotDetected: '未検出',
         statusOff: 'オフ',
         statusUnlocked: 'ロック解除済み',
@@ -1620,15 +1627,17 @@ export const jaOverrides = {
       sectionTitle: 'インストール可能',
       badges: { official: '公式', verified: '検証済み' },
       notInstalled: '未インストール',
-      intro: (name: string) => `${name} は Hermes カタログのプラグインです。インストールすると有効になり、ここで認証情報を入力できます。`,
+      intro: (name: string) =>
+        `${name} は Hermes カタログのプラグインです。インストールすると有効になり、ここで認証情報を入力できます。`,
       disclosure: '開示:',
       install: 'インストール',
       installing: 'インストール中…',
       installed: (name: string) => `${name} をインストールしました`,
       installedDetail: '認証情報を入力して接続してください。',
       installFailed: (name: string) => `${name} をインストールできませんでした`,
-      lazyOff: 'プラグインの自動インストールがオフ (security.allow_lazy_installs) のため、ここからはインストールしません。',
-      runCommand: 'ターミナルでインストール:',
+      lazyOff:
+        'プラグインの自動インストールがオフ (security.allow_lazy_installs) のため、ここからはインストールしません。',
+      runCommand: 'ターミナルでインストール:'
     },
     search: 'メッセージングを検索...',
     statusFilter: {

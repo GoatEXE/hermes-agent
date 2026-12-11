@@ -55,10 +55,12 @@ describe('fork native smoke driver transport', () => {
       }
       send(text) {
         const frame = JSON.parse(text)
-        if (frame.method !== 'vault.bitwarden.items') return
+        assert.ok(['vault.bitwarden.items', 'vault.sources'].includes(frame.method))
         called++
         assert.deepEqual(frame.params, {})
-        queueMicrotask(() => this.onmessage?.({ data: JSON.stringify({ jsonrpc: '2.0', id: frame.id, result: empty }) }))
+        const result = frame.method === 'vault.sources'
+          ? { sources: [{ name: 'bitwarden', installed: true, enabled: true, unlocked: false }] } : empty
+        queueMicrotask(() => this.onmessage?.({ data: JSON.stringify({ jsonrpc: '2.0', id: frame.id, result }) }))
       }
       close() { closed++ }
     }
@@ -68,11 +70,11 @@ describe('fork native smoke driver transport', () => {
         return { ok: true, wsUrl: 'ws://127.0.0.1:9/api/ws?native_dial=synthetic-reservation&profile=default&ticket=synthetic-ticket' }
       } } } })
     const result = await vm.runInContext(probe, context)
-    assert.equal(JSON.stringify(result), JSON.stringify(empty))
-    assert.deepEqual([minted, called, closed], [1, 1, 1])
+    assert.equal(JSON.stringify(result), JSON.stringify({ ...empty, bitwardenInstalled: true }))
+    assert.deepEqual([minted, called, closed], [1, 2, 1])
   })
 
-  it('completes a real synthetic loopback WebSocket handshake and close', async () => {
+  it.each([true, false])('checks CLI availability (%s) over a real synthetic loopback WebSocket', async installed => {
     const server = new WebSocketServer({ host: '127.0.0.1', port: 0, verifyClient: info => {
       const url = new URL(info.req.url, 'http://127.0.0.1')
       return !url.searchParams.has('ticket') && url.searchParams.get('native_dial') === 'synthetic'
@@ -83,9 +85,10 @@ describe('fork native smoke driver transport', () => {
       peerClosed = once(peer, 'close')
       peer.on('message', text => {
         const frame = JSON.parse(String(text))
-        assert.equal(frame.method, 'vault.bitwarden.items')
+        assert.ok(['vault.bitwarden.items', 'vault.sources'].includes(frame.method))
         requests++
-        peer.send(JSON.stringify({ jsonrpc: '2.0', id: frame.id, result: empty }))
+        const result = frame.method === 'vault.sources' ? { sources: [{ name: 'bitwarden', installed }] } : empty
+        peer.send(JSON.stringify({ jsonrpc: '2.0', id: frame.id, result }))
       })
     })
     await once(server, 'listening')
@@ -93,8 +96,11 @@ describe('fork native smoke driver transport', () => {
       const context = vm.createContext({ URL, TextDecoder, TextEncoder, WebSocket, setTimeout, clearTimeout,
         window: { hermesDesktop: { getGatewayWsUrl: async () => ({ ok: true,
           wsUrl: `ws://127.0.0.1:${server.address().port}/api/ws?native_dial=synthetic&ticket=synthetic` }) } } })
-      assert.equal(JSON.stringify(await vm.runInContext(probe, context)), JSON.stringify(empty))
-      assert.equal(requests, 1)
+      const result = await vm.runInContext(probe, context)
+      assert.equal(JSON.stringify(result), JSON.stringify({ ...empty, bitwardenInstalled: installed }))
+      if (installed) expect(() => validateFeatureMetadata(result)).not.toThrow()
+      else expect(() => validateFeatureMetadata(result)).toThrow('Bitwarden CLI')
+      assert.equal(requests, 2)
       await peerClosed
     } finally {
       for (const peer of server.clients) peer.terminate()
@@ -556,11 +562,15 @@ describe('observer workflow selection contracts', () => {
 })
 
 describe('fork native smoke driver admission', () => {
+  it.each([false, undefined])('rejects metadata-only smoke without installed Bitwarden (%s)', bitwardenInstalled => {
+    expect(() => validateFeatureMetadata({ ...empty, bitwardenInstalled })).toThrow('Bitwarden CLI')
+  })
+
   it('rejects wrong runtime identity and nonempty metadata', () => {
     expect(() => validateLiveIdentity({ platform: 'darwin', arch: 'arm64', commit: 'b'.repeat(40) }, { commit: 'a'.repeat(40) })).toThrow()
     expect(() => validateFeatureMetadata({ ...empty, identity: 'existing-profile' })).toThrow()
     expect(() => validateFeatureMetadata({ ...empty, items: [{ secret: 'not-a-live-secret' }] })).toThrow()
-    expect(() => validateFeatureMetadata(empty)).not.toThrow()
+    expect(() => validateFeatureMetadata({ ...empty, bitwardenInstalled: true })).not.toThrow()
   })
 
   it.each(['darwin', 'win32'])('validates synthetic %s paths without claiming native proof', platform => {

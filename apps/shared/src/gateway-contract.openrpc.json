@@ -4471,6 +4471,24 @@
       }
     },
     {
+      "name": "vault.bitwarden.install",
+      "summary": "Explicitly install the pinned Password Manager CLI only; does not enable, authenticate, unlock, or grant access.",
+      "params": [
+        {
+          "name": "params",
+          "schema": {
+            "$ref": "#/components/schemas/ProfileParams"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$ref": "#/components/schemas/BitwardenInstallResult"
+        }
+      }
+    },
+    {
       "name": "vault.bitwarden.items",
       "summary": "Read cached projected Bitwarden metadata without invoking the CLI; identity is a fingerprint or null.",
       "params": [
@@ -7638,6 +7656,20 @@
           "organization_id"
         ],
         "title": "BitwardenCollection",
+        "type": "object"
+      },
+      "BitwardenInstallResult": {
+        "additionalProperties": false,
+        "properties": {
+          "installed": {
+            "title": "Installed",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "installed"
+        ],
+        "title": "BitwardenInstallResult",
         "type": "object"
       },
       "BitwardenItemsResult": {

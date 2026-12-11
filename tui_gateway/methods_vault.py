@@ -60,6 +60,37 @@ def _(rid, params: dict) -> dict:
         return _err(rid, 5095, str(e))
 
 
+@method("vault.bitwarden.install")
+def _(rid, params: dict) -> dict:
+    """Provision only the pinned PM package, never account/session or source state."""
+    import os
+
+    import pm
+    from agent.runtime_scope import bind_state, scope_for_profile
+    from agent.vault_backends.base import is_installed
+    from hermes_cli.profiles_run_elsewhere import run_elsewhere_refusal
+    from hermes_constants import get_hermes_home
+    from tui_gateway.ws_legacy_fallback import connection_profile_home
+
+    # The ordinary RPC decorator hydrates secrets. This credential-free operation instead binds
+    # the same full runtime state with an EMPTY secret scope and a deferred terminal policy.
+    profile = str(params.get("profile") or "").strip()
+    home = (_profile_home(profile) if profile else connection_profile_home()) or get_hermes_home()
+    with bind_state(scope_for_profile(home), secrets={}, hydrate_secrets=False, defer_terminal=True):
+        if run_elsewhere_refusal() is not None:
+            return _err(rid, 5095, "Bitwarden CLI installation unavailable; this profile runs elsewhere")
+        try:
+            pm.ensure("bw", explicit=True)
+            selected = pm.installed_package("bw")
+            if selected is None or not selected.binary.is_file() or not os.access(selected.binary, os.X_OK):
+                return _err(rid, 5095, "Bitwarden CLI installation failed; try again")
+            if not is_installed("bitwarden"):
+                return _err(rid, 5095, "Bitwarden CLI installed but not detected; check the configured vault.bitwarden.binary_path override")
+            return _ok(rid, {"installed": True})
+        except Exception:  # health: allow BLE001 -- installation failures may embed subprocess output or paths; return only fixed safe copy
+            return _err(rid, 5095, "Bitwarden CLI installation failed; try again")
+
+
 @method("vault.bitwarden.items")
 @_profile_scoped
 def _(rid, params: dict) -> dict:
@@ -295,4 +326,4 @@ def register(server) -> None:
     # later requests (including Stop) need to remain responsive while those round trips run.
     server._LONG_HANDLERS = server._LONG_HANDLERS | {
         "vault.preview.fill", "vault.list", "vault.bitwarden.sync", "vault.project_access.list", "vault.project_access.set",
-        "vault.project_access.test"}
+        "vault.project_access.test", "vault.bitwarden.install"}

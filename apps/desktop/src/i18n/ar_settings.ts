@@ -191,6 +191,12 @@ export const arSettings = {
         lockedDesc: 'مكتشف. سيطلب منك الوكيل فتحه عند الحاجة إلى بيانات دخول، أو افتحه الآن.',
         unlockedDesc: 'مفتوح لهذه الجلسة. يُقفل تلقائيًا بعد 30 دقيقة من الخمول أو عند إغلاق Hermes.',
         statusLocked: 'مقفل',
+        installBitwarden: 'تثبيت Bitwarden CLI',
+        installing: 'جارٍ التثبيت…',
+        retryInstall: 'إعادة محاولة التثبيت',
+        installFailed: 'فشل التثبيت. أعد المحاولة أو تحقق من إعداد vault.bitwarden.binary_path.',
+        bitwardenNotInstalled:
+          'ثبّت Bitwarden CLI على هذه البوابة. لا يسجّل التثبيت الدخول ولا يفتح القفل ولا يمنح صلاحية الوصول.',
         statusNotDetected: 'غير مكتشف',
         statusOff: 'متوقف',
         statusUnlocked: 'مفتوح',

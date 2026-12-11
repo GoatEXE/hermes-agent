@@ -22,6 +22,7 @@ import shutil
 
 from scripts.bundles.distribution import bundle_environment, validate_config
 from hermes_platform.resolver.core import locate_command
+from pm.lock import Facts, Lockfile
 
 
 def admit_actions(env: dict[str, str]) -> None:
@@ -275,6 +276,36 @@ def validate_macos_signature(app: Path, app_id: str) -> None:
                              capture_output=True, text=True, timeout=30, check=False)
     if details.returncode or f"Identifier={app_id}" not in details.stderr.splitlines():
         raise ValueError("installed mac application signing identity differs")
+
+
+def validate_bundled_bitwarden(resources: Path, stamp: dict, work: Path, env: dict[str, str]) -> None:
+    """Probe the final packaged executable, not a system CLI or a user's account."""
+    try:
+        root = resources / "agent-payload"
+        runtime = stamp["runtime"]
+        tools = payload_member(root, runtime["toolsDir"])
+        code = payload_member(root, runtime["repoDir"])
+        lock = Lockfile(code / "pm/lock.json")
+        fact = Facts(tools / "facts.json").get("bw")
+        version = lock.version("bw")
+        target = f'{stamp["platform"]}-{stamp["arch"]}'
+        artifacts = [entry["sha256"] for entry in lock.artifacts("bw", target)]
+        if not version or not artifacts or not fact or fact.get("version") != version or fact.get("artifacts") != artifacts:
+            raise ValueError("Bitwarden CLI pin differs")
+        name = "bw.exe" if stamp["platform"] == "win32" else "bw"
+        binary = payload_member(root, f'{runtime["toolsDir"]}/{fact["entry"]}/{name}')
+        home = work / "bitwarden-probe"
+        home.mkdir(exist_ok=True)
+        keep = {"PATH", "SYSTEMROOT", "WINDIR", "COMSPEC", "PATHEXT", "LANG", "LC_ALL"}
+        child = {key: value for key, value in env.items() if key.upper() in keep}
+        child.update(dict.fromkeys(("HOME", "USERPROFILE", "APPDATA", "LOCALAPPDATA", "XDG_CONFIG_HOME",
+                                    "CFFIXED_USER_HOME", "BITWARDENCLI_APPDATA_DIR", "TMPDIR", "TMP", "TEMP"), str(home)))
+        result = subprocess.run([str(binary), "--version"], env=child, cwd=home,
+                                stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=60, check=False)
+        if result.returncode or result.stdout.strip() != version:
+            raise ValueError("Bitwarden CLI version probe failed")
+    except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError):
+        raise ValueError("Bundled Bitwarden CLI verification failed") from None
 
 
 def make_receipt(request: SmokeRequest, arch: str, stamp: dict, artifact_sha256: str,
@@ -576,6 +607,7 @@ def execute_smoke(request: SmokeRequest, arch: str, node: str) -> None:
     if request.platform == "darwin":
         validate_macos_signature(resources.parent.parent, request.config["identity"]["appId"])
     stamp = validate_install(resources, request, arch)
+    validate_bundled_bitwarden(resources, stamp, request.work, env)
     os_home = Path(env["HOME"])
     # NSIS must not have launched or initialized the profile during install.
     # The live driver rechecks absence, then creates only these admitted roots.

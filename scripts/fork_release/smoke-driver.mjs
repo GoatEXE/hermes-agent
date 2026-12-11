@@ -83,6 +83,9 @@ export function validateFeatureMetadata(result) {
       !['items', 'organizations', 'collections'].every(key => Array.isArray(result[key]) && result[key].length === 0)) {
     throw new Error('Fresh metadata RPC did not return an empty, credential-free profile')
   }
+  if (result.bitwardenInstalled !== true) {
+    throw new Error('Bundled Bitwarden CLI is unavailable in the fresh profile')
+  }
 }
 
 // Runs entirely inside the installed renderer; credentials never leave it.
@@ -102,6 +105,8 @@ export async function readFeatureMetadata(openSocket) {
     stage = 'connect'
     socket = openSocket(wsUrl)
     return await new Promise((resolve, reject) => {
+      const requests = { 'fork-smoke-metadata': 'vault.bitwarden.items', 'fork-smoke-sources': 'vault.sources' }
+      const results = new Map()
       timer = setTimeout(() => { stage = 'timeout'; reject() }, 30_000)
       socket.onerror = socket.onclose = () => reject()
       socket.onopen = () => {
@@ -110,16 +115,23 @@ export async function readFeatureMetadata(openSocket) {
         // metadata RPC needs no client.capabilities hello or server callbacks.
         stage = 'rpc'
         try {
-          socket.send(JSON.stringify({ jsonrpc: '2.0', id: 'fork-smoke-metadata',
-            method: 'vault.bitwarden.items', params: {} }))
+          for (const [id, method] of Object.entries(requests)) {
+            socket.send(JSON.stringify({ jsonrpc: '2.0', id, method, params: {} }))
+          }
         } catch { reject() }
       }
       socket.onmessage = event => {
         try {
           const message = JSON.parse(String(event.data))
-          if (message.id !== 'fork-smoke-metadata') return
-          if (message.error || !Object.hasOwn(message, 'result')) reject()
-          else resolve(message.result)
+          if (!Object.hasOwn(requests, message.id)) return
+          if (message.error || !Object.hasOwn(message, 'result')) { reject(); return }
+          results.set(message.id, message.result)
+          if (results.size === Object.keys(requests).length) {
+            const sources = results.get('fork-smoke-sources')?.sources
+            const bitwardenInstalled = Array.isArray(sources) && sources.some(source =>
+              source?.name === 'bitwarden' && source.installed === true)
+            resolve({ ...results.get('fork-smoke-metadata'), bitwardenInstalled })
+          }
         } catch { reject() }
       }
     })
